@@ -8,7 +8,6 @@
 //! Run with `--pathtracer` to use Solari's reference pathtracer (ground truth)
 //! instead of the realtime lighting system.
 
-mod baked_material;
 mod camera;
 mod hud;
 mod scene;
@@ -46,19 +45,20 @@ fn main() {
         "8f6b1d2e-3c4a-4f5b-9a7c-1e2d3f4a5b6c"
     )));
 
-    // `baked_material::BakedMaterialPlugin` registers the `material.ron` asset
-    // loader the game uses to load baked InstaMAT PBR textures. It is entirely
-    // feature-free — no InstaMAT / FFI code is compiled into the game binary;
-    // the offline `instamat_bake` tool produces the plain PNGs + `material.ron`
-    // this loader consumes. The plugin must come after `DefaultPlugins` — it
-    // calls `AssetApp` methods that require the `AssetServer` to exist.
+    // `bevy_instamat::BakedMaterialPlugin` registers the `material.ron` asset
+    // loader the game uses to load baked InstaMAT PBR textures. It comes from
+    // the optional `bevy-instamat` dependency crate's feature-free surface — no
+    // InstaMAT / FFI code is compiled into the game binary; the offline
+    // `instamat_bake` tool produces the plain PNGs + `material.ron` this loader
+    // consumes. The plugin must come after `DefaultPlugins` — it calls
+    // `AssetApp` methods that require the `AssetServer` to exist.
     app.insert_resource(args).add_plugins((
         DefaultPlugins,
         SolariPlugins,
         FreeCameraPlugin,
         FrameTimeDiagnosticsPlugin::default(),
         RenderDiagnosticsPlugin,
-        baked_material::BakedMaterialPlugin,
+        bevy_instamat::BakedMaterialPlugin,
     ));
 
     // The pathtracer is opt-in: its render node is only registered when asked

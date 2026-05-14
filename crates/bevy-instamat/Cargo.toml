@@ -1,0 +1,41 @@
+[package]
+name = "bevy-instamat"
+version = "0.1.0"
+edition = "2021"
+description = "InstaMAT → Bevy integration: a feature-free baked-material loader, plus a dev-side offline batch baker behind the `instamat` feature."
+license = "MIT"
+
+[dependencies]
+# Feature-free deps — the game crate compiles exactly these.
+# `bevy_solari` is required because `baked_material.rs`'s demo system spawns a
+# `RaytracingMesh3d` (verified: src/baked_material.rs imports
+# `bevy::solari::prelude::RaytracingMesh3d`). The loader proper only needs
+# bevy_asset/bevy_image/bevy_pbr, all in `bevy`'s default features, but the
+# in-crate demo system pulls Solari — so the feature is enabled here.
+bevy = { workspace = true, features = ["bevy_solari"] }
+serde = { workspace = true }
+ron = { workspace = true }
+
+# `instamat`-feature-only deps — the dev-side baker. The game never enables the
+# feature, so these never enter the game build.
+# libloading: runtime dlopen of libInstaMATNativeInterface.so (no build.rs).
+# image: PNG encoding in `bake_output.rs`.
+libloading = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+
+[features]
+# OFF by default. Gates the FFI + bake modules (`src/instamat/`) and the
+# `instamat_bake` batch-baker binary. The game crate depends on this crate with
+# the feature OFF, so `cargo build -p bevy-naadf` compiles ZERO InstaMAT code.
+# Needs InstaMAT Studio + the extracted native-interface wrapper .so (see
+# `.envrc.example`). NOTE: no `bevy/asset_processor`, no `bevy/file_watcher` —
+# v1's AssetProcessor path is rejected; the baker is a plain CLI.
+instamat = ["dep:libloading", "dep:image"]
+
+# The batch baker. `required-features` keeps it out of a feature-off build
+# entirely — `cargo build -p bevy-instamat` (no feature) does not even try to
+# compile this target, so no whole-file `#[cfg]` stub is needed.
+[[bin]]
+name = "instamat_bake"
+path = "src/bin/instamat_bake.rs"
+required-features = ["instamat"]

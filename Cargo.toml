@@ -1,62 +1,28 @@
-[package]
-name = "bevy-naadf"
-version = "0.1.0"
-edition = "2021"
-description = "Bevy 0.19 + Solari raytracing + DLSS Ray Reconstruction — foundation for the NAADF port"
-license = "MIT"
-# Adding the dev-side `instamat_bake` binary (src/bin/) makes the target set
-# ambiguous for a bare `cargo run`; pin the game binary as the default so
-# `cargo run` always runs the game. The bake tool is run explicitly with
-# `cargo run --bin instamat_bake --features instamat`.
-default-run = "bevy-naadf"
+# bevy-naadf — virtual Cargo workspace (no [package]; the root is not a crate).
+#
+# Two member crates under crates/:
+#   * bevy-naadf     — the shippable game (Bevy 0.19 + Solari + DLSS).
+#   * bevy-instamat  — the InstaMAT → Bevy integration: a feature-free baked-
+#                      material loader the game depends on, plus a dev-side
+#                      offline batch baker behind the `instamat` feature.
+[workspace]
+resolver = "2"
+members = ["crates/bevy-naadf", "crates/bevy-instamat"]
 
-[dependencies]
-# bevy_solari       = realtime raytraced lighting (experimental).
-# bluenoise_texture = ships the blue-noise KTX2 Solari samples from.
-# free_camera       = the prebuilt fly-camera from bevy_camera_controller (off by default).
-# The `dlss` feature is forwarded from this crate's own `[features]` below.
-bevy = { version = "=0.19.0-rc.1", features = [
-    "bevy_solari",
-    "bluenoise_texture",
-    "free_camera",
-] }
-
-# serde + ron: the `material.ron` manifest format. Both the dev-side bake tool
-# (writes the manifest) and the shippable game (`baked_material.rs` deserializes
-# it) need these, so they are NON-optional — they are not InstaMAT code and the
-# game build depends on them. Both are already resolved transitively in
-# Cargo.lock, and they are tiny, so this adds no real cost to the default build.
+# Shared dependency versions — both crates inherit via `<dep>.workspace = true`.
+# Each crate's own [dependencies] adds `features = [...]` on top (bevy's feature
+# set differs per crate, so only the version is pinned here).
+[workspace.dependencies]
+bevy = { version = "=0.19.0-rc.1" }
 serde = { version = "1", features = ["derive"] }
 ron = "0.12"
+libloading = { version = "0.8" }
+image = { version = "0.25", default-features = false, features = ["png"] }
 
-# --- InstaMAT BAKING (dev-side only, gated behind the `instamat` feature) ---
-# libloading: runtime dlopen of libInstaMATNativeInterface.so (Q2 — no build.rs).
-# image: PNG *encoding* in `bake_output.rs`. The game does NOT need `image`
-# directly — Bevy's stock ImageLoader decodes the baked PNGs. Both are reachable
-# ONLY from `src/bin/instamat_bake.rs`; the game binary compiles neither.
-libloading = { version = "0.8", optional = true }
-image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
-
-[features]
-default = ["dlss"]
-# DLSS Ray Reconstruction. Forwards to Bevy's `dlss` feature, whose transitive
-# `dlss_wgpu` build step needs the DLSS SDK + Vulkan + clang (see .cargo/config.toml).
-# Build with `--no-default-features` to compile without the SDK installed.
-dlss = ["bevy/dlss"]
-# Mirrors Bevy's escape hatch so `cargo build --all-features` works without the
-# SDK; it overrides `dlss` at the Bevy level.
-force_disable_dlss = ["bevy/force_disable_dlss"]
-# InstaMAT material BAKING (dev-side only). Gates `src/bin/instamat_bake.rs` and
-# the `src/instamat/` modules it drives. The game binary (`src/main.rs`) compiles
-# NONE of this. Needs InstaMAT Studio + the extracted native-interface wrapper
-# .so (see .envrc.example). Off by default — exactly like `dlss`, it requires an
-# external SDK. NOTE: no `bevy/asset_processor`, no `bevy/file_watcher` — the bake
-# tool is a plain CLI, not a Bevy app, and the game does no asset processing.
-instamat = ["dep:libloading", "dep:image"]
-
-# Bevy's standard fast-iteration tweak: optimise dependencies even in dev builds.
-[profile.dev.package."*"]
-opt-level = 3
-
+# Bevy's standard fast-iteration tweak, hoisted to the workspace so it applies
+# to every member crate.
 [profile.dev]
 opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

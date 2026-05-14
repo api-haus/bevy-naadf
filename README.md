@@ -55,36 +55,59 @@ shell you run `cargo` from.
 
 ## Build & run
 
+This repository is a Cargo **workspace** with two member crates under `crates/`:
+
+- **`bevy-naadf`** — the shippable game (this crate; Bevy 0.19 + Solari + DLSS).
+- **`bevy-instamat`** — the InstaMAT → Bevy integration: a feature-free baked-material
+  loader the game depends on, plus a dev-side offline batch baker behind the `instamat`
+  feature (see *InstaMAT material baking* below).
+
+A [`justfile`](justfile) provides the task runner:
+
 ```sh
-cargo run --release
+just build           # build the game crate (cargo build -p bevy-naadf)
+just run             # run the game     (cargo run   -p bevy-naadf)
+just test            # whole-workspace tests
+just --list          # all recipes
 ```
+
+`just run` exports `BEVY_ASSET_ROOT` so Bevy resolves the repo-root `assets/` directory
+regardless of which crate's binary Cargo runs; `.cargo/config.toml` also sets it as a
+non-`just` safety net, so a bare `cargo run -p bevy-naadf` works too. For a release build,
+`cargo run -p bevy-naadf --release`.
 
 The first build compiles all of Bevy and `dlss_wgpu`, so it takes a while. A successful
 build confirms the `dlss_wgpu` build script found `DLSS_SDK`, `VULKAN_SDK`, and `clang`.
 
 ## InstaMAT material baking (dev-side only)
 
-The optional `instamat` Cargo feature gates a **developer-side** tool,
-`src/bin/instamat_bake.rs`, that bakes an InstaMAT `.imp` package into plain PBR texture
+The `bevy-instamat` crate's optional `instamat` Cargo feature gates a **developer-side**
+batch baker, `crates/bevy-instamat/src/bin/instamat_bake.rs`. In one run it scans **all**
+InstaMAT `.imp` packages under `assets/materials/` and bakes each into plain PBR texture
 files — per-channel PNGs plus a `material.ron` manifest under `assets/materials/<name>/`.
+Run it as a pre-build step whenever a `.imp` source changes:
 
 ```sh
-cargo run --bin instamat_bake --features instamat -- "<path/to/material.imp>" assets/materials/<name>
+just bake
+# = cargo run -p bevy-instamat --bin instamat_bake --features instamat
 ```
 
-The bake tool drives the InstaMAT native runtime through its C-ABI wrapper
+The baker drives the InstaMAT native runtime through its C-ABI wrapper
 (`libInstaMATNativeInterface.so`), `dlopen`ed at runtime — point `INSTAMAT_NATIVE_INTERFACE`
 (and optionally `INSTAMAT_STUDIO`) at your own InstaMAT install via the gitignored `.envrc`
 (see `.envrc.example`). InstaMAT is **non-commercial / client-side use only** under the
-InstaMAT Software License Agreement: the InstaMAT libraries and any `.imp` content are
-**never vendored or committed** to this repository — they are discovered at runtime from
-your own install. The `.imp` input stays a dev-side file you point the tool at by path.
+InstaMAT Software License Agreement: the InstaMAT libraries are **never vendored or
+committed** to this repository — they are discovered at runtime from your own install. The
+`.imp` source packages under `assets/materials/` are committed repo source but are excluded
+from the shipped distribution.
 
 **Only the baked *output* ships.** The plain PNGs + `material.ron` under
 `assets/materials/<name>/` are committed (they are ordinary texture files, no InstaMAT
-content), and the game loads them through stock Bevy asset loading via
-`src/baked_material.rs`. The shippable game binary (`cargo run`, default features) compiles
-**zero** InstaMAT / FFI code — `instamat` gates only the `instamat_bake` tool.
+content), and the game loads them through stock Bevy asset loading via the feature-free
+`bevy_instamat::BakedMaterialPlugin`. The shippable game crate `bevy-naadf` depends on
+`bevy-instamat` with the `instamat` feature **off** — so the game build compiles **zero**
+InstaMAT / FFI code. The crate boundary makes this structural: the FFI lives entirely in
+`bevy-instamat`'s `instamat`-gated modules, which `bevy-naadf` never enables.
 
 ### Reference pathtracer
 
@@ -122,14 +145,24 @@ DLSS GPU timings.
 
 ## Project layout
 
-| File                   | Responsibility                                                       |
-| ---------------------- | -------------------------------------------------------------------- |
-| `src/main.rs`          | App wiring: plugins, `DlssProjectId`, CLI args, system scheduling     |
-| `src/scene.rs`         | Procedural scene — meshes, materials, lights, `RaytracingMesh3d`      |
-| `src/camera.rs`        | Camera spawn (Solari + conditional DLSS-RR) and the runtime `D` toggle |
-| `src/hud.rs`           | Diagnostics overlay                                                  |
-| `.envrc.example`       | Template for the gitignored `.envrc` (`DLSS_SDK`, `VULKAN_SDK`)       |
-| `.cargo/config.toml`   | `mold` linker config — no machine-specific paths                     |
+A Cargo workspace; the two member crates live under `crates/`.
+
+| Path                                          | Responsibility                                                       |
+| --------------------------------------------- | -------------------------------------------------------------------- |
+| `Cargo.toml`                                  | Virtual workspace manifest — `members`, shared dependency versions   |
+| `justfile`                                    | Task runner — `bake` / `build` / `run` / `test` / `check-gate`       |
+| `crates/bevy-naadf/`                          | The shippable game crate                                             |
+| `crates/bevy-naadf/src/main.rs`               | App wiring: plugins, `DlssProjectId`, CLI args, system scheduling     |
+| `crates/bevy-naadf/src/scene.rs`              | Procedural scene — meshes, materials, lights, `RaytracingMesh3d`      |
+| `crates/bevy-naadf/src/camera.rs`             | Camera spawn (Solari + conditional DLSS-RR) and the runtime `D` toggle |
+| `crates/bevy-naadf/src/hud.rs`                | Diagnostics overlay                                                  |
+| `crates/bevy-instamat/`                       | InstaMAT → Bevy integration crate                                    |
+| `crates/bevy-instamat/src/baked_material.rs`  | Feature-free: `material.ron` loader + `BakedMaterialPlugin`           |
+| `crates/bevy-instamat/src/instamat/`          | `instamat`-feature-gated: FFI + bake modules (dev-side only)          |
+| `crates/bevy-instamat/src/bin/instamat_bake.rs` | `instamat`-feature-gated: the offline batch baker                  |
+| `assets/materials/`                           | `.imp` source packages + committed baked `<name>/` output dirs       |
+| `.envrc.example`                              | Template for the gitignored `.envrc` (`DLSS_SDK`, `INSTAMAT_*`, …)    |
+| `.cargo/config.toml`                          | `mold` linker config + `BEVY_ASSET_ROOT` — no machine-specific paths |
 
 ## Roadmap
 

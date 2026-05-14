@@ -1,0 +1,35 @@
+[package]
+name = "bevy-naadf"
+version = "0.1.0"
+edition = "2021"
+description = "Bevy 0.19 + Solari raytracing + DLSS Ray Reconstruction — foundation for the NAADF port"
+license = "MIT"
+
+[dependencies]
+# The game's Bevy feature set — unchanged from the pre-workspace package manifest.
+# bevy_solari       = realtime raytraced lighting (experimental).
+# bluenoise_texture = ships the blue-noise KTX2 Solari samples.
+# free_camera       = the prebuilt fly-camera from bevy_camera_controller.
+bevy = { workspace = true, features = [
+    "bevy_solari",
+    "bluenoise_texture",
+    "free_camera",
+] }
+
+# The InstaMAT integration crate — DEFAULT FEATURES ONLY. The `instamat` feature
+# is NEVER enabled here: that is the structural hard gate. `bevy-naadf` pulls in
+# `bevy-instamat`'s feature-free surface (the `material.ron` loader + plugin) and
+# zero FFI / libloading / image / `instamat/` code. No `features = [...]`, no
+# `default-features = false` — `bevy-instamat` has no `default` feature set, so
+# `instamat` stays opt-in and uncompiled here.
+bevy-instamat = { path = "../bevy-instamat" }
+
+[features]
+default = ["dlss"]
+# DLSS Ray Reconstruction. Forwards to Bevy's `dlss` feature, whose transitive
+# `dlss_wgpu` build step needs the DLSS SDK + Vulkan + clang (see .cargo/config.toml).
+# Build with `--no-default-features` to compile without the SDK installed.
+dlss = ["bevy/dlss"]
+# Mirrors Bevy's escape hatch so `cargo build --all-features` works without the
+# SDK; it overrides `dlss` at the Bevy level.
+force_disable_dlss = ["bevy/force_disable_dlss"]

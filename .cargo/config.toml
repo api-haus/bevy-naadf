@@ -7,3 +7,15 @@
 [target.x86_64-unknown-linux-gnu]
 linker = "clang"
 rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+
+# Point Bevy at the repo-root `assets/` dir for any binary in this workspace.
+# Bevy resolves its asset root from BEVY_ASSET_ROOT first, then CARGO_MANIFEST_DIR;
+# under `cargo run -p bevy-naadf` the latter is `crates/bevy-naadf/`, which has no
+# `assets/`. `relative = true` resolves "." against the directory containing this
+# `.cargo/config.toml` (the repo root) — so a bare `cargo run` from anywhere in
+# the workspace still finds the root `assets/`. The `just` recipes also export
+# BEVY_ASSET_ROOT (the load-bearing path); this is the non-`just` safety net.
+# Unlike DLSS_SDK / VULKAN_SDK this is NOT a machine-specific path — it is a fixed
+# workspace-relative path, so it belongs in committed cargo config.
+[env]
+BEVY_ASSET_ROOT = { value = ".", relative = true }
