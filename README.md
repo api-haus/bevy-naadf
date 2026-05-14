@@ -62,6 +62,30 @@ cargo run --release
 The first build compiles all of Bevy and `dlss_wgpu`, so it takes a while. A successful
 build confirms the `dlss_wgpu` build script found `DLSS_SDK`, `VULKAN_SDK`, and `clang`.
 
+## InstaMAT material baking (dev-side only)
+
+The optional `instamat` Cargo feature gates a **developer-side** tool,
+`src/bin/instamat_bake.rs`, that bakes an InstaMAT `.imp` package into plain PBR texture
+files — per-channel PNGs plus a `material.ron` manifest under `assets/materials/<name>/`.
+
+```sh
+cargo run --bin instamat_bake --features instamat -- "<path/to/material.imp>" assets/materials/<name>
+```
+
+The bake tool drives the InstaMAT native runtime through its C-ABI wrapper
+(`libInstaMATNativeInterface.so`), `dlopen`ed at runtime — point `INSTAMAT_NATIVE_INTERFACE`
+(and optionally `INSTAMAT_STUDIO`) at your own InstaMAT install via the gitignored `.envrc`
+(see `.envrc.example`). InstaMAT is **non-commercial / client-side use only** under the
+InstaMAT Software License Agreement: the InstaMAT libraries and any `.imp` content are
+**never vendored or committed** to this repository — they are discovered at runtime from
+your own install. The `.imp` input stays a dev-side file you point the tool at by path.
+
+**Only the baked *output* ships.** The plain PNGs + `material.ron` under
+`assets/materials/<name>/` are committed (they are ordinary texture files, no InstaMAT
+content), and the game loads them through stock Bevy asset loading via
+`src/baked_material.rs`. The shippable game binary (`cargo run`, default features) compiles
+**zero** InstaMAT / FFI code — `instamat` gates only the `instamat_bake` tool.
+
 ### Reference pathtracer
 
 ```sh

@@ -1,101 +1,35 @@
-//! InstaMAT → Bevy integration.
+//! Offline InstaMAT bake-tool internals — **dev-side only**.
 //!
-//! Bakes `.imp` (InstaMAT Package) files into [`StandardMaterial`]s at build
-//! time, by driving the InstaMAT native runtime through its C-ABI wrapper
-//! (`libInstaMATNativeInterface.so`). The wrapper is `dlopen`ed at runtime via
-//! `libloading` (no `build.rs`, no link-time native dependency), and the whole
-//! integration is gated behind the optional `instamat` Cargo feature so the
-//! crate still compiles and the app still runs when InstaMAT Studio is absent —
-//! exactly the discovery-and-degradation convention the `dlss` feature uses.
+//! This module tree is compiled **only** as part of the `instamat_bake` binary
+//! (`src/bin/instamat_bake.rs`), and **only** when the `instamat` Cargo feature
+//! is on. The shippable game binary (`src/main.rs`) does not declare this module
+//! at all — it pulls in zero InstaMAT / FFI / `libloading` / `image` code.
 //!
-//! Pipeline shape (Q3 — build-time `AssetProcessor`):
+//! The bake tool turns a `.imp` (InstaMAT Package) file plus the InstaMAT native
+//! runtime into **plain PBR texture files on disk** (`base_color.png`,
+//! `normal.png`, … + `material.ron`). It drives the InstaMAT native runtime
+//! through its C-ABI wrapper (`libInstaMATNativeInterface.so`), `dlopen`ed at
+//! runtime via `libloading` — no `build.rs`, no link-time native dependency.
+//!
+//! Pipeline shape (offline, dev machine):
 //!
 //! ```text
-//!   assets/materials/foo.imp                (source asset — ImpPackage / ImpLoader)
-//!        │  ImpMaterialProcessor::process   (drives InstaMAT, bakes PBR textures)
-//!        ▼
-//!   imported_assets/Default/.../foo.imp     (BakedMaterial — embeds texture bytes)
-//!        │  BakedMaterialLoader::load       (pure Rust — no InstaMAT, no dlopen)
-//!        ▼
-//!   StandardMaterial + Image sub-assets     (consumed by the running Bevy app)
+//!   <some>.imp
+//!     │  discovery::resolve   — find the InstaMAT install from INSTAMAT_* env vars
+//!     │  ffi::InstaMat        — dlopen wrapper, LoadLinkedLibrary, InitializeModules
+//!     │  bake::bake           — load package, execute first graph object, pull bytes
+//!     │  pbr_map::map_channels— classify outputs, expand RGB→RGBA, pack metallic/roughness
+//!     │  bake_output::write   — encode per-channel PNGs + write material.ron
+//!     ▼
+//!   assets/materials/<name>/{base_color,normal,metallic_roughness,occlusion,emissive}.png
+//!                            material.ron
 //! ```
 //!
-//! The InstaMAT runtime lives **only** inside the `AssetProcessor` thread (owned
-//! by `ImpMaterialProcessor`); the realtime render loop never links or loads it.
+//! Only the *output* (plain PNGs + a RON manifest) ships in the game build; the
+//! `.imp` input and the InstaMAT libraries never enter the repo.
 
-#[cfg(feature = "instamat")]
-mod asset;
-#[cfg(feature = "instamat")]
-mod bake;
-#[cfg(feature = "instamat")]
-mod consumer;
-#[cfg(feature = "instamat")]
-mod discovery;
-#[cfg(feature = "instamat")]
-mod ffi;
-#[cfg(feature = "instamat")]
-mod loader;
-#[cfg(feature = "instamat")]
-mod pbr_map;
-#[cfg(feature = "instamat")]
-mod processor;
-
-#[cfg(feature = "instamat")]
-use bevy::prelude::*;
-
-// ---- feature on ----------------------------------------------------------
-
-/// Wires the InstaMAT asset pipeline into the app: registers the `ImpPackage`
-/// and `BakedMaterial` asset types, the `.imp` loaders, and the
-/// `ImpMaterialProcessor` build-time processor.
-#[cfg(feature = "instamat")]
-pub struct InstaMatPlugin;
-
-#[cfg(feature = "instamat")]
-impl Plugin for InstaMatPlugin {
-    fn build(&self, app: &mut App) {
-        app.init_asset::<asset::ImpPackage>()
-            .init_asset::<asset::BakedMaterial>()
-            .register_asset_loader(loader::ImpLoader)
-            .register_asset_loader(loader::BakedMaterialLoader)
-            // `register_asset_processor` / `set_default_asset_processor` are
-            // no-ops at runtime if the `AssetProcessor` resource is absent
-            // (bevy_asset lib.rs:600-605,627-632) — safe whether or not the
-            // binary was launched in processed mode.
-            .register_asset_processor(processor::ImpMaterialProcessor::default())
-            .set_default_asset_processor::<processor::ImpMaterialProcessor>("imp");
-
-        app.add_systems(Startup, consumer::setup_instamat_demo)
-            .add_systems(Update, consumer::apply_baked_materials);
-    }
-}
-
-/// The [`AssetPlugin`] the app must run under for the InstaMAT build-time bake
-/// to happen: processed mode with the asset processor forced on. Applied via
-/// `DefaultPlugins.set(instamat::asset_plugin())` in `main`.
-#[cfg(feature = "instamat")]
-pub fn asset_plugin() -> AssetPlugin {
-    AssetPlugin {
-        mode: bevy::asset::AssetMode::Processed,
-        use_asset_processor_override: Some(true),
-        ..default()
-    }
-}
-
-// ---- feature off (no-op shell) ------------------------------------------
-
-/// No-op when the crate is built without InstaMAT support.
-#[cfg(not(feature = "instamat"))]
-pub struct InstaMatPlugin;
-
-#[cfg(not(feature = "instamat"))]
-impl bevy::prelude::Plugin for InstaMatPlugin {
-    fn build(&self, _app: &mut bevy::prelude::App) {}
-}
-
-/// The default (unprocessed) [`AssetPlugin`] when InstaMAT support is off — the
-/// app does no build-time asset processing.
-#[cfg(not(feature = "instamat"))]
-pub fn asset_plugin() -> bevy::prelude::AssetPlugin {
-    bevy::prelude::AssetPlugin::default()
-}
+pub mod bake;
+pub mod bake_output;
+pub mod discovery;
+pub mod ffi;
+pub mod pbr_map;

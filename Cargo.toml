@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2021"
 description = "Bevy 0.19 + Solari raytracing + DLSS Ray Reconstruction — foundation for the NAADF port"
 license = "MIT"
+# Adding the dev-side `instamat_bake` binary (src/bin/) makes the target set
+# ambiguous for a bare `cargo run`; pin the game binary as the default so
+# `cargo run` always runs the game. The bake tool is run explicitly with
+# `cargo run --bin instamat_bake --features instamat`.
+default-run = "bevy-naadf"
 
 [dependencies]
 # bevy_solari       = realtime raytraced lighting (experimental).
@@ -16,14 +21,21 @@ bevy = { version = "=0.19.0-rc.1", features = [
     "free_camera",
 ] }
 
-# --- InstaMAT integration (all optional, gated behind the `instamat` feature) ---
+# serde + ron: the `material.ron` manifest format. Both the dev-side bake tool
+# (writes the manifest) and the shippable game (`baked_material.rs` deserializes
+# it) need these, so they are NON-optional — they are not InstaMAT code and the
+# game build depends on them. Both are already resolved transitively in
+# Cargo.lock, and they are tiny, so this adds no real cost to the default build.
+serde = { version = "1", features = ["derive"] }
+ron = "0.12"
+
+# --- InstaMAT BAKING (dev-side only, gated behind the `instamat` feature) ---
 # libloading: runtime dlopen of libInstaMATNativeInterface.so (Q2 — no build.rs).
-# serde + ron: the self-contained on-disk form of the baked material the asset
-# processor writes and the BakedMaterialLoader reads back. All three are already
-# resolved transitively in Cargo.lock, so this adds no new version negotiation.
+# image: PNG *encoding* in `bake_output.rs`. The game does NOT need `image`
+# directly — Bevy's stock ImageLoader decodes the baked PNGs. Both are reachable
+# ONLY from `src/bin/instamat_bake.rs`; the game binary compiles neither.
 libloading = { version = "0.8", optional = true }
-serde = { version = "1", features = ["derive"], optional = true }
-ron = { version = "0.12", optional = true }
+image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
 
 [features]
 default = ["dlss"]
@@ -34,19 +46,13 @@ dlss = ["bevy/dlss"]
 # Mirrors Bevy's escape hatch so `cargo build --all-features` works without the
 # SDK; it overrides `dlss` at the Bevy level.
 force_disable_dlss = ["bevy/force_disable_dlss"]
-# InstaMAT material baking. Off by default — needs InstaMAT Studio + the extracted
-# native-interface wrapper .so (see .envrc.example). The build still compiles and the
-# app still runs with this feature off; the asset processor + .imp loader simply
-# aren't registered. Mirrors the `dlss` discovery-and-degradation convention.
-# `bevy/asset_processor` enables AssetProcessor construction in AssetPlugin;
-# `bevy/file_watcher` enables source re-processing when a .imp changes.
-instamat = [
-    "dep:libloading",
-    "dep:serde",
-    "dep:ron",
-    "bevy/asset_processor",
-    "bevy/file_watcher",
-]
+# InstaMAT material BAKING (dev-side only). Gates `src/bin/instamat_bake.rs` and
+# the `src/instamat/` modules it drives. The game binary (`src/main.rs`) compiles
+# NONE of this. Needs InstaMAT Studio + the extracted native-interface wrapper
+# .so (see .envrc.example). Off by default — exactly like `dlss`, it requires an
+# external SDK. NOTE: no `bevy/asset_processor`, no `bevy/file_watcher` — the bake
+# tool is a plain CLI, not a Bevy app, and the game does no asset processing.
+instamat = ["dep:libloading", "dep:image"]
 
 # Bevy's standard fast-iteration tweak: optimise dependencies even in dev builds.
 [profile.dev.package."*"]

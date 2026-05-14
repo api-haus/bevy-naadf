@@ -123,9 +123,9 @@ unsafe fn borrowed_cstr_to_string(ptr: *const std::os::raw::c_char) -> String {
 /// The InstaMAT native runtime. RAII: [`Drop`] calls `Uninitialize`.
 ///
 /// Construct with [`InstaMat::initialize`]. There is exactly one logical
-/// instance per process — the SDK is single-instance and not thread-safe, so
-/// the asset processor serializes all access through a `Mutex` (see
-/// `processor.rs`).
+/// instance per process — the SDK is single-instance and not thread-safe, but
+/// the `instamat_bake` tool is a single-threaded CLI doing one bake per process,
+/// so no `Mutex` or other synchronization is needed.
 pub struct InstaMat {
     raw: RawInstaMat,
 }
@@ -241,9 +241,9 @@ impl InstaMat {
 
 impl Drop for InstaMat {
     fn drop(&mut self) {
-        // SAFETY: no other InstaMAT call is in flight (the processor serializes
-        // access); Uninitialize is the documented shutdown call (step 7 of the
-        // native-interface sequence).
+        // SAFETY: no other InstaMAT call is in flight (the bake tool is
+        // single-threaded, one bake per process); Uninitialize is the documented
+        // shutdown call (step 7 of the native-interface sequence).
         unsafe {
             (self.raw.uninitialize)();
         }

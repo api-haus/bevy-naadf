@@ -17,22 +17,67 @@
 //!   when it is `Srgb` / `Linear`, and fall back to the per-channel default
 //!   otherwise.
 //!
-//! Pure functions over `Vec<BakedChannel>` → [`BakedMaterialData`]; no Bevy
-//! `Asset`/`Image` construction happens here (that is `loader.rs`'s job).
+//! Pure functions over `Vec<BakedChannel>` → [`BakedTextureSet`]; no Bevy
+//! `Asset`/`Image` construction happens here. `bake_output.rs` turns the
+//! [`BakedTextureSet`] into PNG files + a `material.ron` manifest on disk.
 
-use super::asset::{BakedMaterialData, BakedTexture};
 use super::bake::BakedChannel;
 use super::ffi::types::{ColorSpace, PixelType};
 
 /// Stable `u32` discriminants for the handful of `wgpu` `TextureFormat`s this
-/// pipeline produces. Stored in [`BakedTexture::format`] so the serde on-disk
-/// surface carries no `wgpu` type. `loader.rs` maps these back to real
-/// `TextureFormat` values.
+/// pipeline produces. Stored in [`BakedTexture::format`] so the in-memory
+/// surface carries no `wgpu` type; `bake_output.rs` reads it to decide the
+/// channel's intended color space when writing `material.ron`.
 pub mod texture_format {
     /// `TextureFormat::Rgba8UnormSrgb` — sRGB color data (base color, emissive).
     pub const RGBA8_UNORM_SRGB: u32 = 0;
     /// `TextureFormat::Rgba8Unorm` — linear data (normal, packed M/R, AO).
     pub const RGBA8_UNORM: u32 = 1;
+}
+
+/// One baked RGBA8 texture — pixels plus the dimensions and the stable
+/// `texture_format` discriminant. Relocated here from the deleted v1 `asset.rs`;
+/// `bake_output.rs` encodes each one to a PNG. Tightly packed: `width*height*4`
+/// bytes.
+#[derive(Debug, Clone)]
+pub struct BakedTexture {
+    /// Texture width in pixels.
+    pub width: u32,
+    /// Texture height in pixels.
+    pub height: u32,
+    /// `wgpu` `TextureFormat`, as a stable [`texture_format`] discriminant.
+    /// `RGBA8_UNORM_SRGB` ⇒ the pixels are sRGB-encoded; `RGBA8_UNORM` ⇒ linear.
+    /// Records the color-space intent `map_channels` chose per channel; the
+    /// PNG writer derives the manifest's color space from channel identity, so
+    /// this is consumed only by `pbr_map`'s own tests today, but it is the
+    /// authoritative per-texture record and is kept on the struct deliberately.
+    #[allow(dead_code)]
+    pub format: u32,
+    /// Raw RGBA8 pixel bytes, tightly packed for `width × height`.
+    pub pixels: Vec<u8>,
+}
+
+/// A full set of baked PBR textures from one bake — the output of
+/// [`map_channels`]. Renamed from v1's `BakedMaterialData`; the v1 Bevy `Asset`
+/// coupling is gone. `bake_output.rs` writes this to disk as per-channel PNGs +
+/// a `material.ron` manifest.
+#[derive(Debug, Default)]
+pub struct BakedTextureSet {
+    /// sRGB base color / albedo.
+    pub base_color: Option<BakedTexture>,
+    /// Linear metallic+roughness, packed: roughness in G, metallic in B
+    /// (Bevy's `StandardMaterial` sampling convention).
+    pub metallic_roughness: Option<BakedTexture>,
+    /// Linear tangent-space normal map.
+    pub normal_map: Option<BakedTexture>,
+    /// Linear ambient-occlusion map.
+    pub occlusion: Option<BakedTexture>,
+    /// sRGB emissive map.
+    pub emissive: Option<BakedTexture>,
+    /// Scalar roughness fallback for when InstaMAT emitted no roughness output.
+    pub perceptual_roughness: f32,
+    /// Scalar metallic fallback for when InstaMAT emitted no metallic output.
+    pub metallic: f32,
 }
 
 /// Which `StandardMaterial` slot an InstaMAT output feeds.
@@ -143,17 +188,17 @@ fn rgba_texture(width: u32, height: u32, format: u32, pixels: Vec<u8>) -> BakedT
 }
 
 /// Maps a full set of [`BakedChannel`]s from one bake into a
-/// [`BakedMaterialData`] ready to serialize.
+/// [`BakedTextureSet`] ready for `bake_output::write` to encode to disk.
 ///
 /// - sRGB-vs-linear `TextureFormat` is chosen per channel.
 /// - roughness + metallic are packed into one `metallic_roughness` texture
 ///   (`R=0, G=roughness, B=metallic, A=255`); if only one is present the other
 ///   channel is filled from the scalar default; if neither is present the
 ///   packed texture is omitted and the scalar fields drive shading.
-pub fn map_channels(channels: &[BakedChannel]) -> BakedMaterialData {
+pub fn map_channels(channels: &[BakedChannel]) -> BakedTextureSet {
     // StandardMaterial scalar defaults — used when InstaMAT emits no
     // metallic/roughness output (Bevy: perceptual_roughness 0.5, metallic 0.0).
-    let mut data = BakedMaterialData {
+    let mut data = BakedTextureSet {
         perceptual_roughness: 0.5,
         metallic: 0.0,
         ..Default::default()
