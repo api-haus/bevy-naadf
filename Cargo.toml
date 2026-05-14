@@ -16,6 +16,15 @@ bevy = { version = "=0.19.0-rc.1", features = [
     "free_camera",
 ] }
 
+# --- InstaMAT integration (all optional, gated behind the `instamat` feature) ---
+# libloading: runtime dlopen of libInstaMATNativeInterface.so (Q2 — no build.rs).
+# serde + ron: the self-contained on-disk form of the baked material the asset
+# processor writes and the BakedMaterialLoader reads back. All three are already
+# resolved transitively in Cargo.lock, so this adds no new version negotiation.
+libloading = { version = "0.8", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+ron = { version = "0.12", optional = true }
+
 [features]
 default = ["dlss"]
 # DLSS Ray Reconstruction. Forwards to Bevy's `dlss` feature, whose transitive
@@ -25,6 +34,19 @@ dlss = ["bevy/dlss"]
 # Mirrors Bevy's escape hatch so `cargo build --all-features` works without the
 # SDK; it overrides `dlss` at the Bevy level.
 force_disable_dlss = ["bevy/force_disable_dlss"]
+# InstaMAT material baking. Off by default — needs InstaMAT Studio + the extracted
+# native-interface wrapper .so (see .envrc.example). The build still compiles and the
+# app still runs with this feature off; the asset processor + .imp loader simply
+# aren't registered. Mirrors the `dlss` discovery-and-degradation convention.
+# `bevy/asset_processor` enables AssetProcessor construction in AssetPlugin;
+# `bevy/file_watcher` enables source re-processing when a .imp changes.
+instamat = [
+    "dep:libloading",
+    "dep:serde",
+    "dep:ron",
+    "bevy/asset_processor",
+    "bevy/file_watcher",
+]
 
 # Bevy's standard fast-iteration tweak: optimise dependencies even in dev builds.
 [profile.dev.package."*"]

@@ -10,6 +10,7 @@
 
 mod camera;
 mod hud;
+mod instamat;
 mod scene;
 
 use bevy::{
@@ -45,12 +46,20 @@ fn main() {
         "8f6b1d2e-3c4a-4f5b-9a7c-1e2d3f4a5b6c"
     )));
 
+    // `instamat::asset_plugin()` selects the `AssetPlugin` mode: with the
+    // `instamat` feature it is processed mode (so the build-time `.imp` →
+    // material bake runs); without it, the default unprocessed `AssetPlugin`.
+    // `instamat::InstaMatPlugin` registers the InstaMAT asset pipeline (a pure
+    // no-op without the feature). Both names always exist, so `main` needs no
+    // `#[cfg]`. The plugin must come after `DefaultPlugins` — it touches
+    // `AssetApp` methods that require `AssetServer`/`AssetProcessor` to exist.
     app.insert_resource(args).add_plugins((
-        DefaultPlugins,
+        DefaultPlugins.set(instamat::asset_plugin()),
         SolariPlugins,
         FreeCameraPlugin,
         FrameTimeDiagnosticsPlugin::default(),
         RenderDiagnosticsPlugin,
+        instamat::InstaMatPlugin,
     ));
 
     // The pathtracer is opt-in: its render node is only registered when asked

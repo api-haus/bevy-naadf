@@ -3,3 +3,9 @@
 
 # Local environment — machine-specific paths (see .envrc.example)
 .envrc
+
+# InstaMAT: source .imp packages and the asset-processor output are never
+# committed. The .imp files are proprietary InstaMAT content discovered from
+# the user's own install; imported_assets/ is build output.
+/assets/materials/*.imp
+/imported_assets
