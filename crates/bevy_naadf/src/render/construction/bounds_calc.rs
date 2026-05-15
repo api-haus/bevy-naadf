@@ -353,7 +353,6 @@ pub fn naadf_bounds_compute_node(
     let n_rounds = construction_config.n_bounds_rounds.max(1);
 
     let diagnostics = render_context.diagnostic_recorder();
-    let diagnostics = diagnostics.as_deref();
     let encoder = render_context.command_encoder();
     let time_span = diagnostics.time_span(encoder, BOUNDS_COMPUTE_SPAN);
     dispatch_regime_2_rounds(

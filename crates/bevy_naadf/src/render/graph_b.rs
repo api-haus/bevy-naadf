@@ -82,7 +82,6 @@ pub fn naadf_atmosphere_node(
     let workgroups = texels_per_frame.div_ceil(ATMOSPHERE_WORKGROUP_SIZE).max(1);
 
     let diagnostics = render_context.diagnostic_recorder();
-    let diagnostics = diagnostics.as_deref();
     let encoder = render_context.command_encoder();
     let time_span = diagnostics.time_span(encoder, ATMOSPHERE_SPAN);
     {
@@ -140,7 +139,6 @@ pub fn naadf_ray_queue_node(
     let workgroups = gi_gpu.pixel_count.div_ceil(FIRST_HIT_WORKGROUP_SIZE).max(1);
 
     let diagnostics = render_context.diagnostic_recorder();
-    let diagnostics = diagnostics.as_deref();
     let encoder = render_context.command_encoder();
     let time_span = diagnostics.time_span(encoder, RAY_QUEUE_SPAN);
     {
@@ -201,7 +199,6 @@ pub fn naadf_global_illum_node(
     };
 
     let diagnostics = render_context.diagnostic_recorder();
-    let diagnostics = diagnostics.as_deref();
     let encoder = render_context.command_encoder();
     let time_span = diagnostics.time_span(encoder, GLOBAL_ILLUM_SPAN);
     {
@@ -259,7 +256,6 @@ pub fn naadf_sample_refine_clear_node(
     let workgroups = gi_gpu.bucket_count.div_ceil(FIRST_HIT_WORKGROUP_SIZE).max(1);
 
     let diagnostics = render_context.diagnostic_recorder();
-    let diagnostics = diagnostics.as_deref();
     let encoder = render_context.command_encoder();
     let time_span = diagnostics.time_span(encoder, SAMPLE_REFINE_SPAN);
     {
@@ -300,7 +296,6 @@ pub fn naadf_sample_refine_valid_history_node(
     };
 
     let diagnostics = render_context.diagnostic_recorder();
-    let diagnostics = diagnostics.as_deref();
     let encoder = render_context.command_encoder();
     let time_span = diagnostics.time_span(encoder, SAMPLE_REFINE_SPAN);
     {
@@ -343,7 +338,6 @@ pub fn naadf_sample_refine_count_valid_node(
     };
 
     let diagnostics = render_context.diagnostic_recorder();
-    let diagnostics = diagnostics.as_deref();
     let encoder = render_context.command_encoder();
     let time_span = diagnostics.time_span(encoder, SAMPLE_REFINE_SPAN);
     {
@@ -383,7 +377,6 @@ pub fn naadf_sample_refine_count_invalid_node(
     };
 
     let diagnostics = render_context.diagnostic_recorder();
-    let diagnostics = diagnostics.as_deref();
     let encoder = render_context.command_encoder();
     let time_span = diagnostics.time_span(encoder, SAMPLE_REFINE_SPAN);
     {
@@ -430,7 +423,6 @@ pub fn naadf_sample_refine_buckets_node(
     let workgroups = gi_gpu.bucket_count.div_ceil(FIRST_HIT_WORKGROUP_SIZE).max(1);
 
     let diagnostics = render_context.diagnostic_recorder();
-    let diagnostics = diagnostics.as_deref();
     let encoder = render_context.command_encoder();
     let time_span = diagnostics.time_span(encoder, SAMPLE_REFINE_SPAN);
     {
@@ -488,7 +480,6 @@ pub fn naadf_spatial_resampling_node(
     let workgroups = gi_gpu.pixel_count.div_ceil(FIRST_HIT_WORKGROUP_SIZE).max(1);
 
     let diagnostics = render_context.diagnostic_recorder();
-    let diagnostics = diagnostics.as_deref();
     let encoder = render_context.command_encoder();
     let time_span = diagnostics.time_span(encoder, SPATIAL_RESAMPLING_SPAN);
     {
@@ -552,7 +543,6 @@ pub fn naadf_denoise_node(
     let workgroups = gi_gpu.pixel_count.div_ceil(FIRST_HIT_WORKGROUP_SIZE).max(1);
 
     let diagnostics = render_context.diagnostic_recorder();
-    let diagnostics = diagnostics.as_deref();
     let encoder = render_context.command_encoder();
     let time_span = diagnostics.time_span(encoder, DENOISE_SPAN);
     {

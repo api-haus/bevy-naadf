@@ -37,6 +37,7 @@ use std::num::NonZeroU64;
 use bevy::core_pipeline::FullscreenShader;
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
+use bevy::image::BevyDefault;
 use bevy::render::camera::ExtractedCamera;
 use bevy::render::render_resource::{
     binding_types::{
@@ -48,7 +49,7 @@ use bevy::render::render_resource::{
     ShaderStages, TextureFormat, TextureSampleType, VertexState,
 };
 use bevy::render::renderer::RenderDevice;
-use bevy::render::view::ExtractedView;
+use bevy::render::view::{ExtractedView, ViewTarget};
 use bevy::shader::{Shader, ShaderDefVal};
 
 use crate::render::gpu_types::{
@@ -896,6 +897,15 @@ pub fn prepare_blit_pipeline(
     views: Query<&ExtractedView, With<ExtractedCamera>>,
 ) {
     for view in &views {
-        let _ = pipelines.blit_pipeline_for(view.target_format, &pipeline_cache);
+        // Bevy 0.18 `ExtractedView` exposes `hdr: bool` rather than a
+        // `target_format` field; pick the matching view-target format the same
+        // way `bevy_render::view::prepare_view_targets` does
+        // (`bevy_render-0.18.1/src/view/mod.rs:1093`).
+        let format = if view.hdr {
+            ViewTarget::TEXTURE_FORMAT_HDR
+        } else {
+            TextureFormat::bevy_default()
+        };
+        let _ = pipelines.blit_pipeline_for(format, &pipeline_cache);
     }
 }

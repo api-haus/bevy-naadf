@@ -30,12 +30,11 @@ pub mod pipelines;
 pub mod prepare;
 pub mod taa;
 
-use bevy::core_pipeline::schedule::Core3d;
-use bevy::core_pipeline::tonemapping::tonemapping;
-use bevy::core_pipeline::Core3dSystems;
+use bevy::core_pipeline::core_3d::graph::{Core3d, Node3d};
 use bevy::prelude::*;
+use bevy::render::render_graph::{RenderGraphExt, ViewNodeRunner};
 use bevy::render::{
-    ExtractSchedule, GpuResourceAppExt, Render, RenderApp, RenderSystems,
+    ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems,
 };
 
 use atmosphere::prepare_atmosphere;
@@ -49,44 +48,40 @@ use gi::prepare_gi;
 // path is rewired — `naadf_taa_reproject_node` (now the `base/` variant) +
 // `naadf_calc_new_taa_sample_node` are back in the chain at their §4.2
 // positions.
+// Bevy 0.18 render-graph-node form: `Node`-trait impls registered via
+// `add_render_graph_node` + `add_render_graph_edges`. See
+// `docs/orchestrate/naadf-bevy-port/23-design-bevy-018-downgrade.md` §4.1.
 use graph::{
-    naadf_calc_new_taa_sample_node, naadf_final_blit_node, naadf_first_hit_node,
-    naadf_taa_reproject_node,
+    NaadfCalcNewTaaSampleLabel, NaadfCalcNewTaaSampleNode, NaadfFinalBlitLabel,
+    NaadfFinalBlitNode, NaadfFirstHitLabel, NaadfFirstHitNode, NaadfTaaReprojectLabel,
+    NaadfTaaReprojectNode,
 };
 use graph_b::{
-    naadf_atmosphere_node, naadf_denoise_node, naadf_global_illum_node,
-    naadf_ray_queue_node, naadf_sample_refine_buckets_node,
-    naadf_sample_refine_clear_node, naadf_sample_refine_count_invalid_node,
-    naadf_sample_refine_count_valid_node, naadf_sample_refine_valid_history_node,
-    naadf_spatial_resampling_node,
+    NaadfAtmosphereLabel, NaadfAtmosphereNode, NaadfDenoiseLabel, NaadfDenoiseNode,
+    NaadfGlobalIllumLabel, NaadfGlobalIllumNode, NaadfRayQueueLabel, NaadfRayQueueNode,
+    NaadfSampleRefineBucketsLabel, NaadfSampleRefineBucketsNode,
+    NaadfSampleRefineClearLabel, NaadfSampleRefineClearNode,
+    NaadfSampleRefineCountInvalidLabel, NaadfSampleRefineCountInvalidNode,
+    NaadfSampleRefineCountValidLabel, NaadfSampleRefineCountValidNode,
+    NaadfSampleRefineValidHistoryLabel, NaadfSampleRefineValidHistoryNode,
+    NaadfSpatialResamplingLabel, NaadfSpatialResamplingNode,
 };
-// Phase-C W3 — the regime-2 background AADF queue node lives in the
-// construction sub-module. Inserted before `naadf_atmosphere_node` in the
-// `Core3d` chain per `15-design-c.md` §3.
-use construction::bounds_calc::naadf_bounds_compute_node;
-// Phase-C followup #1 — the runtime GPU producer node. One-shot dispatch
-// of the chunk_calc chain against the production `WorldGpu` buffers,
-// gated by `gpu_construction_enabled` + dependencies-ready. Inserted at
-// the head of the construction-node sequence so its writes precede every
-// downstream consumer (bounds-init seed, change-staging, entity update,
-// atmosphere, first-hit).
-use construction::naadf_gpu_producer_node;
-// Phase-C W2 — the regime-3 world-change node, inserted between
-// `naadf_bounds_compute_node` (W3) and `naadf_entity_update_node` (W4) per
-// `15-design-c.md` §3. Body is gated on
-// `ConstructionEvents::has_pending_changes()` — a single bool check on
-// no-edit frames.
-use construction::world_change::naadf_world_change_node;
+use construction::bounds_calc::{NaadfBoundsComputeLabel, NaadfBoundsComputeNode};
+use construction::{NaadfGpuProducerLabel, NaadfGpuProducerNode};
+use construction::world_change::{NaadfWorldChangeLabel, NaadfWorldChangeNode};
+use construction::entity_update::{NaadfEntityUpdateLabel, NaadfEntityUpdateNode};
 use pipelines::{prepare_blit_pipeline, NaadfPipelines};
 use prepare::{prepare_frame_gpu, prepare_world_gpu};
 use taa::{prepare_taa, TaaRingConfig};
 
-// W4 — the regime-3 entity-update node (gated on
-// `ConstructionConfig.entities_enabled`). The system body is a no-op when the
-// gate is off; with entities off (the W4 default), the chain is functionally
-// byte-identical to pre-W4. See `16-impl-c-W4.md` integration notes for the
-// wave-3 dispatch-body wiring follow-up.
-use construction::entity_update::naadf_entity_update_node;
+/// Bevy 0.18 helper — the replacement for 0.19's `init_gpu_resource::<R>()`
+/// `SubApp` extension. Scheduled in `RenderStartup` so `R::from_world` runs
+/// after the render-device resource exists. See
+/// `docs/orchestrate/naadf-bevy-port/23-design-bevy-018-downgrade.md` §4.2.
+pub fn init_gpu_resource_fn<R: Resource + FromWorld>(world: &mut World) {
+    let res = R::from_world(world);
+    world.insert_resource(res);
+}
 
 /// Plugin: wires the Phase-A NAADF render path into the render sub-app.
 pub struct NaadfRenderPlugin;
@@ -120,8 +115,11 @@ impl Plugin for NaadfRenderPlugin {
             .init_resource::<ExtractedTaaConfig>()
             .init_resource::<ExtractedGiConfig>()
             // Pipelines + bind-group layouts — `FromWorld`, built once in
-            // `RenderStartup` (after the render device exists).
-            .init_gpu_resource::<NaadfPipelines>()
+            // `RenderStartup` (after the render device exists). Bevy 0.18
+            // equivalent of 0.19's `init_gpu_resource::<X>()` — see
+            // `docs/orchestrate/naadf-bevy-port/23-design-bevy-018-downgrade.md`
+            // §4.2.
+            .add_systems(RenderStartup, init_gpu_resource_fn::<NaadfPipelines>)
             // Extract: main world -> render world mirror.
             .add_systems(
                 ExtractSchedule,
@@ -268,36 +266,77 @@ impl Plugin for NaadfRenderPlugin {
             // `16-impl-c-W4.md` "Integration notes for the merge agent");
             // until then, inserting it in the chain is functionally
             // byte-identical to the pre-W4 chain because the gate stays off.
-            .add_systems(
+            // Render-graph wiring — Bevy 0.18 `Node`-trait form
+            // (`docs/orchestrate/naadf-bevy-port/23-design-bevy-018-downgrade.md`
+            // §4.1). The 0.19 `add_systems(Core3d, (n1, n2, ...).chain()
+            // .in_set(Core3dSystems::PostProcess).before(tonemapping))` becomes
+            // `add_render_graph_node` per node + an `add_render_graph_edges`
+            // chain that ends at `Node3d::Tonemapping`.
+            .add_render_graph_node::<NaadfGpuProducerNode>(Core3d, NaadfGpuProducerLabel)
+            .add_render_graph_node::<NaadfBoundsComputeNode>(Core3d, NaadfBoundsComputeLabel)
+            .add_render_graph_node::<NaadfWorldChangeNode>(Core3d, NaadfWorldChangeLabel)
+            .add_render_graph_node::<NaadfEntityUpdateNode>(Core3d, NaadfEntityUpdateLabel)
+            .add_render_graph_node::<NaadfAtmosphereNode>(Core3d, NaadfAtmosphereLabel)
+            .add_render_graph_node::<NaadfFirstHitNode>(Core3d, NaadfFirstHitLabel)
+            .add_render_graph_node::<NaadfTaaReprojectNode>(Core3d, NaadfTaaReprojectLabel)
+            .add_render_graph_node::<NaadfSampleRefineClearNode>(
+                Core3d,
+                NaadfSampleRefineClearLabel,
+            )
+            .add_render_graph_node::<NaadfRayQueueNode>(Core3d, NaadfRayQueueLabel)
+            .add_render_graph_node::<NaadfGlobalIllumNode>(Core3d, NaadfGlobalIllumLabel)
+            .add_render_graph_node::<NaadfSampleRefineValidHistoryNode>(
+                Core3d,
+                NaadfSampleRefineValidHistoryLabel,
+            )
+            .add_render_graph_node::<NaadfSampleRefineCountValidNode>(
+                Core3d,
+                NaadfSampleRefineCountValidLabel,
+            )
+            .add_render_graph_node::<NaadfSampleRefineCountInvalidNode>(
+                Core3d,
+                NaadfSampleRefineCountInvalidLabel,
+            )
+            .add_render_graph_node::<NaadfSampleRefineBucketsNode>(
+                Core3d,
+                NaadfSampleRefineBucketsLabel,
+            )
+            .add_render_graph_node::<NaadfSpatialResamplingNode>(
+                Core3d,
+                NaadfSpatialResamplingLabel,
+            )
+            .add_render_graph_node::<NaadfDenoiseNode>(Core3d, NaadfDenoiseLabel)
+            .add_render_graph_node::<NaadfCalcNewTaaSampleNode>(
+                Core3d,
+                NaadfCalcNewTaaSampleLabel,
+            )
+            .add_render_graph_node::<ViewNodeRunner<NaadfFinalBlitNode>>(
+                Core3d,
+                NaadfFinalBlitLabel,
+            )
+            .add_render_graph_edges(
                 Core3d,
                 (
-                    // Phase-C followup #1 — runtime GPU producer: one-shot
-                    // dispatch of chunk_calc chain to populate the production
-                    // `WorldGpu::chunks/blocks/voxels` from `dense_voxel_types`
-                    // via Algorithm 1. Sits at the head so all downstream
-                    // construction + render nodes read GPU-produced data.
-                    naadf_gpu_producer_node,
-                    naadf_bounds_compute_node,
-                    naadf_world_change_node,
-                    naadf_entity_update_node,
-                    naadf_atmosphere_node,
-                    naadf_first_hit_node,
-                    naadf_taa_reproject_node,
-                    naadf_sample_refine_clear_node,
-                    naadf_ray_queue_node,
-                    naadf_global_illum_node,
-                    naadf_sample_refine_valid_history_node,
-                    naadf_sample_refine_count_valid_node,
-                    naadf_sample_refine_count_invalid_node,
-                    naadf_sample_refine_buckets_node,
-                    naadf_spatial_resampling_node,
-                    naadf_denoise_node,
-                    naadf_calc_new_taa_sample_node,
-                    naadf_final_blit_node,
-                )
-                    .chain()
-                    .in_set(Core3dSystems::PostProcess)
-                    .before(tonemapping),
+                    NaadfGpuProducerLabel,
+                    NaadfBoundsComputeLabel,
+                    NaadfWorldChangeLabel,
+                    NaadfEntityUpdateLabel,
+                    NaadfAtmosphereLabel,
+                    NaadfFirstHitLabel,
+                    NaadfTaaReprojectLabel,
+                    NaadfSampleRefineClearLabel,
+                    NaadfRayQueueLabel,
+                    NaadfGlobalIllumLabel,
+                    NaadfSampleRefineValidHistoryLabel,
+                    NaadfSampleRefineCountValidLabel,
+                    NaadfSampleRefineCountInvalidLabel,
+                    NaadfSampleRefineBucketsLabel,
+                    NaadfSpatialResamplingLabel,
+                    NaadfDenoiseLabel,
+                    NaadfCalcNewTaaSampleLabel,
+                    NaadfFinalBlitLabel,
+                    Node3d::Tonemapping,
+                ),
             );
     }
 }

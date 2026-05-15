@@ -37,7 +37,7 @@ path = "src/bin/bake.rs"
 # `basis-universal` (Bevy's runtime Basis transcoder) is added native-only in the
 # `[target.'cfg(not(wasm32))']` section below — its C++ cannot cross-compile to
 # the `wasm32-unknown-unknown` web target.
-bevy = { version = "=0.19.0-rc.1", features = [
+bevy = { version = "=0.18.1", features = [
     "free_camera",
 ] }
 # bytemuck = #[repr(C)] <-> &[u8] for the GPU-mirror structs (render/gpu_types.rs).
@@ -89,7 +89,7 @@ thiserror = "2"
 # for both targets would need either a wasm C sysroot or a `bevy_voxel_world`
 # style dual-format (BC7 + ETC2) pre-transcoding baker.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-bevy = { version = "=0.19.0-rc.1", features = [
+bevy = { version = "=0.18.1", features = [
     "asset_processor",
     "basis-universal",
 ] }

@@ -10,9 +10,9 @@
 pub mod position_split;
 
 use bevy::{
-    camera::Hdr,
     camera_controller::free_camera::FreeCamera,
     core_pipeline::tonemapping::Tonemapping, prelude::*,
+    render::view::Hdr,
 };
 
 pub use position_split::{sync_position_split, PositionSplit};

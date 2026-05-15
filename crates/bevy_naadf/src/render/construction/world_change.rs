@@ -405,7 +405,6 @@ pub fn naadf_world_change_node(
     };
 
     let diagnostics = render_context.diagnostic_recorder();
-    let diagnostics = diagnostics.as_deref();
     let encoder = render_context.command_encoder();
     let time_span = diagnostics.time_span(encoder, WORLD_CHANGE_SPAN);
 

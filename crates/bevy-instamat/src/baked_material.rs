@@ -142,14 +142,14 @@ impl AssetLoader for MaterialRonLoader {
             // `resolve_embed_str` resolves `file` as a sibling of `material.ron`
             // (RFC-1808 embedded semantics — the manifest's filename is dropped
             // before concatenation), so the material directory is relocatable.
-            let sibling = manifest_path.resolve_embed_str(file).map_err(|e| {
+            let sibling = manifest_path.resolve_embed(file).map_err(|e| {
                 MaterialRonError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!("invalid sibling texture path `{file}` in material.ron: {e}"),
                 ))
             })?;
             Ok(load_context
-                .load_builder()
+                .loader()
                 .with_settings(move |s: &mut ImageLoaderSettings| {
                     s.is_srgb = srgb;
                 })

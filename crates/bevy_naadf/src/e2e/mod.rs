@@ -27,7 +27,7 @@ pub mod framebuffer;
 pub mod gates;
 pub mod readback;
 
-use bevy::camera::Hdr;
+use bevy::render::view::Hdr;
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::prelude::*;
 use bevy::render::{Render, RenderApp, RenderSystems};

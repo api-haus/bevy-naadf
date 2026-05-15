@@ -93,7 +93,7 @@ pub fn setup_hud(mut commands: Commands) {
         Text::default(),
         TextColor(Color::WHITE),
         TextFont {
-            font_size: FontSize::Px(14.0),
+            font_size: 14.0,
             ..default()
         },
         BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.6)),

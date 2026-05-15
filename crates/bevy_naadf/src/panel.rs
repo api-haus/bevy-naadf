@@ -461,7 +461,7 @@ pub fn setup_panel(mut commands: Commands) {
             Text::default(),
             TextColor(Color::WHITE),
             TextFont {
-                font_size: FontSize::Px(12.0),
+                font_size: 12.0,
                 ..default()
             },
         ))

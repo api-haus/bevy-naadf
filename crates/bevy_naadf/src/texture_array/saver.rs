@@ -19,7 +19,7 @@ use basis_universal::{
     UASTC_QUALITY_DEFAULT,
 };
 use bevy::asset::saver::{AssetSaver, SavedAsset};
-use bevy::asset::{io::Writer, AssetPath, AsyncWriteExt};
+use bevy::asset::{io::Writer, AsyncWriteExt};
 use bevy::image::{Image, ImageFormat, ImageFormatSetting, ImageLoader, ImageLoaderSettings};
 use bevy::reflect::TypePath;
 
@@ -53,9 +53,8 @@ impl AssetSaver for TextureArrayBasisSaver {
     async fn save(
         &self,
         writer: &mut Writer,
-        image: SavedAsset<'_, '_, Image>,
+        image: SavedAsset<'_, Image>,
         _settings: &(),
-        _asset_path: AssetPath<'_>,
     ) -> Result<ImageLoaderSettings, Self::Error> {
         let is_srgb = image.texture_descriptor.format.is_srgb();
         let basis = compress_array_to_basis(&image)?;
