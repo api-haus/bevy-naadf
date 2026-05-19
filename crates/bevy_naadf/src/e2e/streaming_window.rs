@@ -578,10 +578,14 @@ pub fn pin_streaming_window_camera(
             residency
                 .as_deref()
                 .map(|r| {
+                    // farlands-precision Phase 10 — admissions_this_frame is
+                    // now `Vec<(WorldSegmentPos, SlotIndex, u32)>`; this
+                    // histogram only needs the slot id, so we discard the
+                    // generation tag.
                     let in_admissions: std::collections::HashSet<u32> = r
                         .admissions_this_frame
                         .iter()
-                        .map(|(_, s)| s.0)
+                        .map(|(_, s, _)| s.0)
                         .collect();
                     let mut generating = 0usize;
                     let mut resident = 0usize;

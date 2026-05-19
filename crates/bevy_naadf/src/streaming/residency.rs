@@ -1189,7 +1189,7 @@ mod tests {
             for sy in 0..WORLD_SIZE_IN_SEGMENTS.y as i32 {
                 for sx in 0..WORLD_SIZE_IN_SEGMENTS.x as i32 {
                     let w = WorldSegmentPos(IVec3::new(sx, sy, sz));
-                    let slot = residency
+                    let (slot, _gen) = residency
                         .window
                         .allocate_and_bind(w)
                         .expect("bind window segment");
@@ -1217,7 +1217,7 @@ mod tests {
         let mut bound_segments: Vec<(WorldSegmentPos, SlotIndex)> = Vec::new();
         for sx in 0..16i32 {
             let w = WorldSegmentPos(IVec3::new(sx, 0, 0));
-            let slot = residency.window.allocate_and_bind(w).expect("bind");
+            let (slot, _gen) = residency.window.allocate_and_bind(w).expect("bind");
             bound_segments.push((w, slot));
         }
         // Dispatch only 5 of the 16.
@@ -1316,7 +1316,7 @@ mod tests {
         let mut residency = Residency::empty(4);
         for sx in 0..8i32 {
             let w = WorldSegmentPos(IVec3::new(sx, 0, 0));
-            let slot = residency.window.allocate_and_bind(w).expect("bind");
+            let (slot, _gen) = residency.window.allocate_and_bind(w).expect("bind");
             if sx < 3 {
                 residency.dispatched_once.insert(slot);
             }
@@ -1344,7 +1344,7 @@ mod tests {
         // Bind a couple of segments + dispatch one.
         let w0 = WorldSegmentPos(IVec3::new(0, 0, 0));
         let w1 = WorldSegmentPos(IVec3::new(1, 0, 0));
-        let slot0 = residency.window.allocate_and_bind(w0).expect("bind");
+        let (slot0, _gen0) = residency.window.allocate_and_bind(w0).expect("bind");
         let _slot1 = residency.window.allocate_and_bind(w1).expect("bind");
         residency.dispatched_once.insert(slot0);
 
@@ -1407,10 +1407,13 @@ mod tests {
         drain_cross_world_accumulators();
         assert_eq!(super::super::noise_dispatch::pending_dispatch_ack_count(), 0);
 
-        // Push 3 slots via the public helper.
-        super::super::noise_dispatch::push_dispatched_once_ack(SlotIndex(10));
-        super::super::noise_dispatch::push_dispatched_once_ack(SlotIndex(20));
-        super::super::noise_dispatch::push_dispatched_once_ack(SlotIndex(30));
+        // Push 3 slot+gen pairs via the public helper.
+        // farlands-precision Phase 10 — `push_dispatched_once_ack` now takes
+        // `(SlotIndex, u32)` so the main-world ACK validator can drop stale
+        // ACKs for re-bound slots.
+        super::super::noise_dispatch::push_dispatched_once_ack(SlotIndex(10), 1);
+        super::super::noise_dispatch::push_dispatched_once_ack(SlotIndex(20), 1);
+        super::super::noise_dispatch::push_dispatched_once_ack(SlotIndex(30), 1);
         assert_eq!(super::super::noise_dispatch::pending_dispatch_ack_count(), 3);
 
         drain_cross_world_accumulators();

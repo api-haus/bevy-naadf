@@ -28,7 +28,7 @@ Diagnose and fix the bug where voxels become 2× coarser at distance from origin
 - [x] User visual verification of captures — confirmed (a) precision wall actually at ~5M not designed ~50M; (b) walkback-staleness is a separate bug present at ALL distances incl. 50k where precision can't be involved; (c) spawn-initial non-determinism is a gate bug
 - [x] Diagnostic v3 (`09-diagnosis-v3-walkback.md`) — root cause found: `apply_dispatch_acks` missing the bound-state guard that `composition_tests.rs:215-217` simulation already has
 - [x] Checkpoint commit `14c3748` (pre-fix dispatch)
-- [ ] Consolidated fix dispatch — walk-back generation tag + gate warmup budget bump (`10-consolidated-fix.md`)
+- [x] Consolidated fix dispatch — walk-back generation tag + gate warmup budget bump (`10-consolidated-fix.md`); build + lib tests PASS (304/304), e2e gate PASS (12/12 PNGs, 0 notes)
 - [ ] User re-runs e2e gate + live binary; visual verification of fix
 
 ## User-decided constraints

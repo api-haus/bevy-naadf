@@ -262,7 +262,17 @@ pub struct StreamingExtractRender {
     pub static_mode_active: bool,
     /// Per-frame admissions (camera-distance-sorted, capped at
     /// `--max-segments-per-frame`).
-    pub admissions_this_frame: Vec<(WorldSegmentPos, SlotIndex)>,
+    ///
+    /// farlands-precision Phase 10
+    /// (`docs/orchestrate/farlands-precision/10-consolidated-fix.md`) — the
+    /// third element is the **binding-generation counter** captured at the
+    /// moment Pass 3 of `residency_driver` bound the slot. The render-world
+    /// producer node echoes this generation back via
+    /// `push_dispatched_once_ack(slot, gen)` after each `submit`. Carrying the
+    /// generation across the extract barrier lets `apply_dispatch_acks` (next
+    /// frame's `PreUpdate`) drop stale ACKs for slots that were evicted +
+    /// re-bound between dispatch and ACK.
+    pub admissions_this_frame: Vec<(WorldSegmentPos, SlotIndex, u32)>,
     /// Per-frame evictions.
     pub evictions_this_frame: Vec<SlotIndex>,
     /// Camera-anchored sea level + amplitude + noise state — copied from the
@@ -420,16 +430,33 @@ pub static PENDING_CLEAR_ON_BIND_SLOTS: std::sync::Mutex<Vec<SlotIndex>> =
 /// can be re-picked — see `03s-impl-cold-start-fix.md` § Pre-impl
 /// self-review Q1 for the race analysis (verdict: harmless, deterministic
 /// duplicate dispatch).
-pub static PENDING_DISPATCHED_ONCE_SLOTS: std::sync::Mutex<Vec<SlotIndex>> =
+///
+/// **farlands-precision Phase 10**
+/// (`docs/orchestrate/farlands-precision/10-consolidated-fix.md`): entries
+/// now carry the slot's binding-generation counter at submit time. The
+/// main-world `apply_dispatch_acks` validates the generation against
+/// `WindowedSlotMap::generation_of(slot)`; mismatched generations are
+/// dropped silently (the slot has been re-bound to a different world
+/// segment between the producer's submit and the ACK drain — the new
+/// binding owns its own dispatch lifecycle).
+pub static PENDING_DISPATCHED_ONCE_SLOTS: std::sync::Mutex<Vec<(SlotIndex, u32)>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Producer-node helper: push a slot id onto `PENDING_DISPATCHED_ONCE_SLOTS`
-/// after a successful `render_queue.submit`. Public so
-/// `render/construction/mod.rs::naadf_gpu_producer_node` can call it from
-/// the streaming branch.
-pub fn push_dispatched_once_ack(slot: SlotIndex) {
+/// Producer-node helper: push a `(slot, generation)` pair onto
+/// `PENDING_DISPATCHED_ONCE_SLOTS` after a successful `render_queue.submit`.
+/// Public so `render/construction/mod.rs::naadf_gpu_producer_node` can call
+/// it from the streaming branch.
+///
+/// farlands-precision Phase 10 — the generation is the value the producer
+/// received via the per-admission triple `(world_seg, slot, gen)` in
+/// `StreamingExtractRender.admissions_this_frame`; it is the
+/// `WindowedSlotMap::generation_of(slot)` captured at the moment Pass 3 of
+/// `residency_driver` bound the slot. `apply_dispatch_acks` consults the
+/// generation to discriminate ACKs for the current binding from stale ACKs
+/// for a prior binding of the same slot.
+pub fn push_dispatched_once_ack(slot: SlotIndex, generation: u32) {
     if let Ok(mut acc) = PENDING_DISPATCHED_ONCE_SLOTS.lock() {
-        acc.push(slot);
+        acc.push((slot, generation));
     }
 }
 

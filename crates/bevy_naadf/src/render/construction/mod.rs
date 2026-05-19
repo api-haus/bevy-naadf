@@ -3198,7 +3198,14 @@ pub fn naadf_gpu_producer_node(
         // the indirection table to the actual slot index (which may differ
         // from any geometric mapping under pool-driven allocation).
         let mut segments_dispatched: u32 = 0;
-        for (world_seg, slot) in admissions.iter() {
+        // farlands-precision Phase 10
+        // (`docs/orchestrate/farlands-precision/10-consolidated-fix.md`) — the
+        // per-admission tuple is now `(WorldSegmentPos, SlotIndex, u32)` where
+        // the third element is the slot's binding-generation counter at the
+        // moment the main-world residency bound it. We thread the generation
+        // through to `push_dispatched_once_ack` so the next-frame
+        // `apply_dispatch_acks` can drop stale ACKs for re-bound slots.
+        for (world_seg, slot, slot_gen) in admissions.iter() {
             // World origin in voxels — `WorldSegmentPos.0 * SEGMENT_VOXELS`.
             let seg_origin_v = world_seg.0
                 * (crate::streaming::SEGMENT_VOXELS);
@@ -3418,7 +3425,14 @@ pub fn naadf_gpu_producer_node(
             // `dispatched_once.insert` fired in `process_pending_admissions`
             // BEFORE the producer had a chance to early-return on the
             // Frame-0 race window — the cold-start gap diagnosed in `03r`.
-            crate::streaming::push_dispatched_once_ack(*slot);
+            //
+            // farlands-precision Phase 10
+            // (`docs/orchestrate/farlands-precision/10-consolidated-fix.md`)
+            // — push the `(slot, generation)` pair so
+            // `apply_dispatch_acks` can drop stale ACKs whose generation no
+            // longer matches the slot's current binding (evict + re-bind
+            // race between this submit and the next-frame ACK drain).
+            crate::streaming::push_dispatched_once_ack(*slot, *slot_gen);
             segments_dispatched += 1;
         }
 

@@ -376,7 +376,7 @@ mod diagnostics_logger_tests {
             for sy in 0..WORLD_SIZE_IN_SEGMENTS.y as i32 {
                 for sx in 0..WORLD_SIZE_IN_SEGMENTS.x as i32 {
                     let w = WorldSegmentPos(IVec3::new(sx, sy, sz));
-                    let slot = residency
+                    let (slot, _gen) = residency
                         .window
                         .allocate_and_bind(w)
                         .expect("bind window segment");

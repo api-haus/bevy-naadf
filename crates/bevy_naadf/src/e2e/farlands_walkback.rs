@@ -93,8 +93,21 @@ pub const FARLANDS_DISTANCES: &[i64] = &[
 /// Number of warmup ticks before the first capture — long enough for the
 /// streaming preset's cold-start drain (512 segments / 4 admissions/frame =
 /// 128 frames at minimum) plus margin for the WGSL pipeline compile + TAA /
-/// GI history priming. 240 ticks ≈ 4 s at 60 fps.
-pub const FARLANDS_WARMUP_TICKS: u32 = 240;
+/// GI history priming.
+///
+/// **farlands-precision Phase 10 — Bug B fix**
+/// (`docs/orchestrate/farlands-precision/10-consolidated-fix.md`): the prior
+/// flat 240-tick budget sat BELOW the analytical cold-start floor — the
+/// settle predicate (`unfulfilled == 0 && admissions_this_frame.is_empty()`
+/// held for `FARLANDS_SETTLE_STABLE_TICKS = 4`) never gets a chance to fire
+/// because 240 ticks elapse first. The `InitialWarmup` arm of the state
+/// machine (`farlands_walkback_driver`, ~line 430) already exits on EITHER
+/// the predicate holding OR the budget elapsing; lifting the budget to
+/// 1800 ticks (matching `FARLANDS_SETTLE_MAX_TICKS`) makes the
+/// predicate-driven exit the typical path and keeps the budget as a
+/// fail-safe. ~30 s wall-clock at 60 fps; well below the gate's outer 600s
+/// timeout.
+pub const FARLANDS_WARMUP_TICKS: u32 = 1800;
 
 /// Bounded drain budget for each `Screenshot::primary_window()` to deliver
 /// (mirrors `oasis_edit_visual::OASIS_DRAIN_FRAMES`).

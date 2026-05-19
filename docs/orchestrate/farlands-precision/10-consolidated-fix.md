@@ -588,4 +588,204 @@ All updates are pure pattern; no semantic change at the consumer.
 - **Low risk**: the `WindowedSlotMap` generation field adds 2048 B
   (`512 * 4` for the streaming preset) of host memory — negligible.
 
+## Implementation log (2026-05-19)
+
+The original consolidated dispatch crashed mid-run after writing four
+of six sections. A continuation agent completed the remaining edits.
+Both runs are documented here for traceability.
+
+### Pre-crash edits (commit `57b3d19` checkpoint)
+
+- **`crates/bevy_naadf/src/streaming/windowed_slot_map.rs`**:
+  - `WindowedSlotMap` struct (~line 81-114): added
+    `generations: Vec<u32>` field with docstring referencing this
+    design.
+  - `WindowedSlotMap::new` (~line 123-140): initialised
+    `generations: vec![0u32; capacity]`.
+  - `WindowedSlotMap::generation_of(SlotIndex) -> u32` (~line 198-211):
+    new public query method, bounds-checked via `get()`, returns 0 for
+    out-of-range / never-bound slots.
+  - `WindowedSlotMap::allocate_and_bind` (~line 236-282): return type
+    changed to `Option<(SlotIndex, u32)>`. After binding, performs
+    `generations[slot.0 as usize].wrapping_add(1)`; returns the
+    post-bump value with the slot. First bind moves a slot's
+    generation from 0 → 1 (the 0 sentinel reserves "never bound").
+  - `audit_invariants` (~line 461-479): added I1 check that
+    `generations.len() == capacity`.
+  - Tests (`bind_row` helper + ~15 test sites): destructure
+    `(slot, _gen)` from `allocate_and_bind` and use slot as before.
+    `T2 (allocate_and_bind_returns_slots_in_order_starting_from_zero)`
+    pins `gen == 1` for the first bind of each slot.
+- **`crates/bevy_naadf/src/streaming/residency.rs`**:
+  - `Residency.admissions_this_frame` (~line 73-83): changed from
+    `Vec<(WorldSegmentPos, SlotIndex)>` to
+    `Vec<(WorldSegmentPos, SlotIndex, u32)>`. Docstring updated.
+  - `residency_driver` Pass 3 (`~line 649-665`): destructures
+    `let Some((slot, _gen)) = window.allocate_and_bind(w)`. The
+    generation is bumped here but re-read in Pass 4 via
+    `generation_of`.
+  - `process_pending_admissions` (~line 744-764): reads
+    `window.generation_of(slot)` per-pick, pushes triple
+    `(world, slot, gen)` onto `admissions_this_frame`.
+  - `apply_dispatch_acks` (~line 801-839): drains
+    `Vec<(SlotIndex, u32)>` from `PENDING_DISPATCHED_ONCE_SLOTS`.
+    Per-ACK two-step guard:
+      1. `window.lookup_world(slot).is_some()` (still bound), AND
+      2. `window.generation_of(slot) == ack_gen` (current binding).
+    Mismatches are dropped silently.
+  - Tests `slot_admissions_eventually_drain_to_resident` (~line 1066)
+    + `process_pending_admissions_does_not_mark_dispatched_once`
+    (~line 1099): updated to iterate the triple shape
+    `for (_, slot, _gen) in &residency.admissions_this_frame`.
+
+### Post-crash continuation edits
+
+- **`crates/bevy_naadf/src/streaming/noise_dispatch.rs`**:
+  - `StreamingExtractRender.admissions_this_frame` (~line 265-285):
+    changed to `Vec<(WorldSegmentPos, SlotIndex, u32)>`. Docstring
+    explains the generation propagation contract.
+  - `PENDING_DISPATCHED_ONCE_SLOTS` (~line 423-434): static now
+    `Mutex<Vec<(SlotIndex, u32)>>`. Docstring updated with Phase 10
+    semantics (the generation is consumed at the ACK gate).
+  - `push_dispatched_once_ack(slot, generation)` (~line 446-450):
+    signature changed to take the pair; pushes the tuple onto the
+    accumulator. Used by `naadf_gpu_producer_node` after each
+    successful `render_queue.submit`.
+- **`crates/bevy_naadf/src/render/construction/mod.rs`**:
+  - `naadf_gpu_producer_node` streaming branch (~line 3201-3209):
+    destructure changed to
+    `for (world_seg, slot, slot_gen) in admissions.iter()`. Doc
+    comment added explaining the third element.
+  - Per-admission ACK push (~line 3428-3435):
+    `crate::streaming::push_dispatched_once_ack(*slot, *slot_gen)`.
+- **`crates/bevy_naadf/src/streaming/composition_tests.rs`**:
+  - `SimState.pending_ack_slots` (~line 67-79): changed to
+    `Vec<(SlotIndex, u32)>` with docstring matching the production
+    accumulator shape.
+  - `simulate_frame` Pass 1 (~line 145-148): the eviction-driven
+    retain now destructures `(slot, _gen)`.
+  - `simulate_frame` Pass 3 (~line 195-220): captures the gen from
+    `allocate_and_bind`, threads it into
+    `newly_bound_slots: Vec<(SlotIndex, u32)>`.
+  - `simulate_frame` Pass 4 (~line 222-244): drain mirrors production
+    `apply_dispatch_acks` — accept iff bound AND
+    `generation_of(slot) == ack_gen`.
+  - New test `ack_for_rebound_slot_is_dropped_by_generation_guard`
+    (~line 605-715): exercises the exact race the design's "Walked-
+    through" section traces. Binds W_far → slot 0 (gen=1), queues
+    ACK (slot 0, gen=1), evicts via origin shift, rebinds W_near →
+    slot 0 (gen=2), drains the ACK queue. Asserts the stale ACK is
+    dropped (`dispatched_once` stays empty). Then queues the
+    legitimate ACK (slot 0, gen=2) and asserts it passes the guard.
+- **`crates/bevy_naadf/src/e2e/streaming_window.rs`**:
+  - Panic-diagnostic histogram (~line 581-590): pattern updated to
+    `|(_, s, _)| s.0` (no semantic change).
+- **`crates/bevy_naadf/src/e2e/farlands_walkback.rs`**:
+  - `FARLANDS_WARMUP_TICKS` (~line 97-110): `240` → `1800`. Bug B fix.
+    Docstring expanded with Phase 10 reasoning. The existing
+    `InitialWarmup` arm (~line 443-475) already exits on
+    `stable_done || budget_done`; the wider budget makes the
+    predicate-driven exit the typical path.
+- **Test-site fan-out fixes** (Tests touching `allocate_and_bind`
+  that the prior agent did not update):
+  - `crates/bevy_naadf/src/streaming/residency.rs` tests
+    `diagnostics_fully_fulfilled_reports_none_unfulfilled` (~1192),
+    `diagnostics_partial_bind_some_unfulfilled` (~1220),
+    `slot_counters_o1_matches_diagnostics` (~1319),
+    `unfulfilled_camera_window_segments_within_window_only` (~1347):
+    destructure `(slot, _gen)` from `allocate_and_bind`.
+  - `crates/bevy_naadf/src/streaming/mod.rs::fully_fulfilled_residency`
+    (~line 379-385): same.
+  - `crates/bevy_naadf/src/streaming/residency.rs` test
+    `pending_dispatch_ack_count_reflects_state` (~line 1411-1417):
+    updated three `push_dispatched_once_ack` calls to pass the
+    new `(SlotIndex, u32)` pair.
+  - `crates/bevy_naadf/src/streaming/composition_tests.rs` line 675:
+    `lookup_world(w_far)` → `lookup_slot(w_far)` (the test wanted to
+    check the world segment was no longer bound; `lookup_world` takes
+    `SlotIndex`, `lookup_slot` takes `WorldSegmentPos`).
+
+### Code-vs-design divergences (none)
+
+The on-disk code's signatures match the design's `## Design` section
+verbatim. No divergences to flag.
+
+### Out-of-scope confirmations (per brief)
+
+- `noise_terrain.wgsl` and `noise_dispatch.rs::build_noise_terrain_params`
+  precision precompute: untouched. The user's large-coord system will
+  supersede this.
+- 11+ producer early-return paths in `mod.rs:3128-3175`: untouched.
+  Flagged for future hardening.
+- `HashMap`-iteration non-determinism in `process_pending_admissions`:
+  untouched. Secondary cause of `01-spawn-initial` non-determinism.
+
+### Verification gate results
+
+```
+$ timeout 600 cargo build --workspace
+   Compiling bevy-naadf v0.1.0
+    Finished `dev` profile [optimized + debuginfo] target(s) in 41.93s
+```
+**PASS.**
+
+```
+$ timeout 600 cargo test --workspace --lib
+…
+test result: ok. 304 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out
+…
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured
+```
+**PASS.** Suite went from 303 → 304 passing (the new
+`ack_for_rebound_slot_is_dropped_by_generation_guard` race test).
+
+```
+$ timeout 600 cargo run --release --bin e2e_render -- --gate farlands-walkback
+…
+e2e_render --gate farlands-walkback: ALL DONE — captured 4 distances × 3 PNGs each = 12 target paths under target/e2e-screenshots/farlands-walkback/. Notes (0):
+```
+**PASS — 12 PNGs captured, 0 notes (no partials).** Pre-fix the gate
+reported `Notes (1): InitialWarmup: budget 240 ticks elapsed before
+settle (stable=0)`; post-fix the run completes with zero notes
+(the predicate-driven exit fires within the new 1800-tick budget).
+
+### Fresh-eyes escalation
+
+The `## Independent review` section's adversarial pass identified
+**no high-risk items**. The generation-tag pattern is textbook
+ABA-protection for slot pools; the single-threaded main world means
+no atomic-ordering subtlety beyond what `Mutex<Vec<...>>` already
+provides. **No `delegate-reviewer` re-dispatch is recommended.**
+
+Medium-risk item from § Independent review (e): the gate's
+predicate-driven warmup might expose a SEPARATE bug — if post-fix
+the `01-spawn-initial.png` captures still differ across distances, the
+remaining variance is HashMap-iteration non-determinism in
+`process_pending_admissions`, NOT walk-back staleness. That is a
+separately-tracked follow-up per the brief's out-of-scope list.
+
+## Post-fix captures
+
+12 PNGs at absolute paths under the worktree's `target/`:
+
+- `/mnt/archive4/DEV/bevy-naadf/.claude/worktrees/streaming-world/target/e2e-screenshots/farlands-walkback/dist-50000/01-spawn-initial.png`
+- `/mnt/archive4/DEV/bevy-naadf/.claude/worktrees/streaming-world/target/e2e-screenshots/farlands-walkback/dist-50000/02-far.png`
+- `/mnt/archive4/DEV/bevy-naadf/.claude/worktrees/streaming-world/target/e2e-screenshots/farlands-walkback/dist-50000/03-spawn-after-walkback.png`
+- `/mnt/archive4/DEV/bevy-naadf/.claude/worktrees/streaming-world/target/e2e-screenshots/farlands-walkback/dist-500000/01-spawn-initial.png`
+- `/mnt/archive4/DEV/bevy-naadf/.claude/worktrees/streaming-world/target/e2e-screenshots/farlands-walkback/dist-500000/02-far.png`
+- `/mnt/archive4/DEV/bevy-naadf/.claude/worktrees/streaming-world/target/e2e-screenshots/farlands-walkback/dist-500000/03-spawn-after-walkback.png`
+- `/mnt/archive4/DEV/bevy-naadf/.claude/worktrees/streaming-world/target/e2e-screenshots/farlands-walkback/dist-5000000/01-spawn-initial.png`
+- `/mnt/archive4/DEV/bevy-naadf/.claude/worktrees/streaming-world/target/e2e-screenshots/farlands-walkback/dist-5000000/02-far.png`
+- `/mnt/archive4/DEV/bevy-naadf/.claude/worktrees/streaming-world/target/e2e-screenshots/farlands-walkback/dist-5000000/03-spawn-after-walkback.png`
+- `/mnt/archive4/DEV/bevy-naadf/.claude/worktrees/streaming-world/target/e2e-screenshots/farlands-walkback/dist-50000000/01-spawn-initial.png`
+- `/mnt/archive4/DEV/bevy-naadf/.claude/worktrees/streaming-world/target/e2e-screenshots/farlands-walkback/dist-50000000/02-far.png`
+- `/mnt/archive4/DEV/bevy-naadf/.claude/worktrees/streaming-world/target/e2e-screenshots/farlands-walkback/dist-50000000/03-spawn-after-walkback.png`
+
+User to compare each `03-spawn-after-walkback.png` against the
+corresponding `01-spawn-initial.png` per distance — they should now
+match (the walk-back staleness is fixed). The `02-far.png` images at
+5M and 50M will still show progressively coarser noise due to the
+precision wall — that is the out-of-scope precision symptom, slated
+for the large-coordinate system.
+
 

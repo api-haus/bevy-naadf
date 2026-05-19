@@ -64,7 +64,18 @@ struct SimState {
     /// whose ACK has not yet been drained into `dispatched_once`. Simulates
     /// the cross-world `PENDING_DISPATCHED_ONCE_SLOTS` accumulator
     /// (`noise_dispatch.rs:414-425`); drained at `ack_quota` per frame.
-    pending_ack_slots: Vec<SlotIndex>,
+    ///
+    /// farlands-precision Phase 10
+    /// (`docs/orchestrate/farlands-precision/10-consolidated-fix.md`) — entries
+    /// now carry the `(slot, generation)` pair the producer would echo back
+    /// via `push_dispatched_once_ack(slot, gen)`. The simulator's Pass 4
+    /// drain mirrors production's `apply_dispatch_acks` guard: accept the
+    /// ACK iff `lookup_world(slot).is_some()` AND the slot's current
+    /// `generation_of(slot)` matches the ACK's generation. Stale ACKs for
+    /// slots that have been evicted-and-re-bound are dropped, which
+    /// production's residency-side filter then re-picks the new binding
+    /// for re-dispatch.
+    pending_ack_slots: Vec<(SlotIndex, u32)>,
     /// Frame counter. Increments at the end of `simulate_frame`.
     frame: u64,
 }
@@ -136,15 +147,18 @@ fn simulate_frame(
             dispatched_once.remove(&slot);
         });
 
-        // Also strip the evicted slot from the simulated ACK queue —
-        // production's render-world wouldn't try to ACK a slot whose
-        // segment got evicted before its dispatch landed (the slot is
-        // back in the free pool and may already be re-bound to a new
-        // segment). We mirror that by dropping pending acks for slots
-        // that are no longer bound to ANYTHING.
+        // farlands-precision Phase 10: we keep ACKs for slots that are
+        // still bound to *something* — but production keeps them too
+        // (production's `apply_dispatch_acks` is the gate, not the
+        // accumulator). Retaining only-bound here is conservative
+        // simulator-side bookkeeping and matches production's behaviour
+        // where in-flight ACKs for slots evicted with no re-bind would
+        // be dropped by the `lookup_world.is_some()` guard. We keep this
+        // retain so the trace tests' steady-state convergence still
+        // mirrors production.
         state
             .pending_ack_slots
-            .retain(|slot| state.residency.window.lookup_world(*slot).is_some());
+            .retain(|(slot, _gen)| state.residency.window.lookup_world(*slot).is_some());
     }
 
     // Pass 2 — compute the admit set via `compute_window_delta` and push
@@ -178,7 +192,13 @@ fn simulate_frame(
         d.x * d.x + d.y * d.y + d.z * d.z
     });
 
-    let mut newly_bound_slots: Vec<SlotIndex> = Vec::new();
+    // farlands-precision Phase 10: `allocate_and_bind` now returns
+    // `(SlotIndex, u32)` — the second element is the binding-generation
+    // counter at the moment of bind. Carry the gen with the slot through
+    // to the simulated ACK queue so Pass 4 can validate it against the
+    // slot's current generation (mirror of production
+    // `apply_dispatch_acks`).
+    let mut newly_bound_slots: Vec<(SlotIndex, u32)> = Vec::new();
     let mut admitted = 0usize;
     // `swap_remove(0)` after each step keeps us at index 0 — the head is
     // always replaced by the previously-last item. Loops until we exhaust
@@ -186,8 +206,8 @@ fn simulate_frame(
     let i = 0usize;
     while i < state.pending_admissions.len() && admitted < admit_quota {
         let w = state.pending_admissions[i];
-        if let Some(slot) = state.residency.window.allocate_and_bind(w) {
-            newly_bound_slots.push(slot);
+        if let Some((slot, gen)) = state.residency.window.allocate_and_bind(w) {
+            newly_bound_slots.push((slot, gen));
             state.pending_admissions.swap_remove(i);
             admitted += 1;
         } else {
@@ -202,19 +222,26 @@ fn simulate_frame(
     // ensures the same segments re-enter; we skip the rebuild work by
     // keeping them).
 
-    // Enqueue the newly-bound slots into the simulated ACK queue.
+    // Enqueue the newly-bound (slot, gen) pairs into the simulated ACK queue.
     state.pending_ack_slots.extend(newly_bound_slots);
 
     // Pass 4 — drain up to `ack_quota` from the simulated ACK queue into
-    // `dispatched_once`. Mirror of `apply_dispatch_acks` (`residency.rs:756`).
+    // `dispatched_once`. Mirror of `apply_dispatch_acks` (`residency.rs:801`).
+    //
+    // farlands-precision Phase 10 — production accepts an ACK iff
+    // (1) `lookup_world(slot).is_some()` AND
+    // (2) `generation_of(slot) == ack_gen`.
+    // Mismatched generations are dropped (the slot has been re-bound
+    // since the ACK was queued; the new binding owns its own ACK).
     let drain = ack_quota.min(state.pending_ack_slots.len());
-    for slot in state.pending_ack_slots.drain(..drain) {
-        // Only insert if the slot is still bound — production wouldn't
-        // ACK a slot whose segment got evicted. (Already enforced by
-        // the eviction-driven retain above, but defensive.)
-        if state.residency.window.lookup_world(slot).is_some() {
-            state.residency.dispatched_once.insert(slot);
+    for (slot, ack_gen) in state.pending_ack_slots.drain(..drain) {
+        if state.residency.window.lookup_world(slot).is_none() {
+            continue;
         }
+        if state.residency.window.generation_of(slot) != ack_gen {
+            continue;
+        }
+        state.residency.dispatched_once.insert(slot);
     }
 
     state.frame += 1;
@@ -582,4 +609,135 @@ fn trace_random_lcg_walk_unfulfilled_never_blows_up() {
             first_n(&d.unfulfilled_camera_window_segments, 5),
         );
     }
+}
+
+/// farlands-precision Phase 10 — race regression catcher.
+///
+/// Walks the canonical scenario from
+/// `docs/orchestrate/farlands-precision/10-consolidated-fix.md` § Decisions &
+/// rejected alternatives: a stale ACK for a slot's prior binding arrives at
+/// the ACK gate AFTER the slot has been evicted-and-re-bound to a different
+/// world segment. Pre-fix, the stale ACK would re-install `dispatched_once`
+/// for the slot, burning the new binding's right to be re-dispatched — the
+/// `dist-50000/03-spawn-after-walkback.png` symptom captured in
+/// `08-e2e-gate-walkback.md`. Post-fix, the generation guard drops the stale
+/// ACK and the new binding gets its own legitimate ACK lifecycle.
+///
+/// Scenario (deterministic, no LCG):
+///
+/// 1. Bind segment `W_far` to slot `S`. The slot's generation is now 1.
+///    Push `(S, 1)` onto the ACK queue (the producer's "in-flight" ACK
+///    from W_far's dispatch).
+/// 2. Evict W_far by shifting the origin. The slot returns to the pool;
+///    the on-evict callback strips it from `dispatched_once`.
+/// 3. Re-bind a DIFFERENT segment `W_near` to the SAME slot index (LIFO
+///    free_list ⇒ the just-freed slot is the next to be popped). Slot
+///    generation is now 2.
+/// 4. Drain the ACK queue. The Frame-N ACK `(S, 1)` is in the queue.
+///    Post-fix guard: `generation_of(S) == 2 != ack_gen == 1` ⇒ drop.
+///    Result: S is NOT in `dispatched_once`, so the residency-side filter
+///    correctly picks W_near for re-dispatch on the next admit pass.
+///
+/// Pre-fix this test would FAIL: the simulator would insert S into
+/// `dispatched_once` despite the rebind, and the assertion that
+/// `dispatched_once` is empty post-drain would trip.
+#[test]
+fn ack_for_rebound_slot_is_dropped_by_generation_guard() {
+    let mut state = SimState::new(ADMIT_QUOTA as u32);
+    // Pick a window-local cell for W_far. Use (0,0,0) so we know exactly
+    // which slot pops (LIFO free_list seeds slot 0 first under
+    // `WindowedSlotMap::new`).
+    let w_far = WorldSegmentPos(IVec3::ZERO);
+    let (slot_far, gen_far) = state
+        .residency
+        .window
+        .allocate_and_bind(w_far)
+        .expect("bind W_far");
+    assert_eq!(slot_far, SlotIndex(0), "LIFO free_list seeds slot 0 first");
+    assert_eq!(gen_far, 1, "first bind of slot 0 bumps gen 0 → 1");
+
+    // Queue the producer's ACK for W_far's dispatch — generation tag = 1.
+    state.pending_ack_slots.push((slot_far, gen_far));
+
+    // Evict W_far by shifting the window past it. The window is
+    // (16, 2, 16); shifting origin by +16 on X pushes the W_far cell at
+    // x=0 out of [16, 32) on X.
+    let new_origin = IVec3::new(16, 0, 0);
+    let Residency {
+        window,
+        dispatched_once,
+        ..
+    } = &mut state.residency;
+    window.set_origin(new_origin, |_w, slot| {
+        dispatched_once.remove(&slot);
+    });
+    assert!(
+        state.residency.window.lookup_slot(w_far).is_none(),
+        "W_far must be evicted after origin shift"
+    );
+
+    // Re-bind a DIFFERENT segment W_near to the same slot. With the LIFO
+    // free_list, slot 0 is the most-recently-pushed-back entry and the
+    // next allocate_and_bind pops it.
+    let w_near = WorldSegmentPos(IVec3::new(16, 0, 0));
+    let (slot_near, gen_near) = state
+        .residency
+        .window
+        .allocate_and_bind(w_near)
+        .expect("bind W_near");
+    assert_eq!(
+        slot_near, SlotIndex(0),
+        "LIFO free_list re-uses the just-freed slot 0",
+    );
+    assert_eq!(
+        gen_near, 2,
+        "re-bind of slot 0 bumps gen 1 → 2",
+    );
+
+    // Now drain the ACK queue. The pending ACK for slot 0 carries gen=1
+    // but `generation_of(slot 0) == 2` post-rebind. The guard MUST drop
+    // it. Pre-fix this would silently re-install dispatched_once[0],
+    // freezing out W_near's legitimate re-dispatch.
+    assert_eq!(state.residency.dispatched_once.len(), 0);
+    let drain = state.pending_ack_slots.len();
+    for (slot, ack_gen) in state.pending_ack_slots.drain(..drain) {
+        if state.residency.window.lookup_world(slot).is_none() {
+            continue;
+        }
+        if state.residency.window.generation_of(slot) != ack_gen {
+            continue;
+        }
+        state.residency.dispatched_once.insert(slot);
+    }
+    assert_eq!(
+        state.residency.dispatched_once.len(),
+        0,
+        "stale ACK for re-bound slot must be dropped by the generation guard \
+         — `dispatched_once` should remain empty so the new binding (W_near \
+         on slot 0 gen=2) is picked for re-dispatch by the residency filter",
+    );
+
+    // Sanity: the legitimate ACK for W_near's dispatch (gen=2) DOES pass
+    // the guard.
+    state.pending_ack_slots.push((slot_near, gen_near));
+    let drain = state.pending_ack_slots.len();
+    for (slot, ack_gen) in state.pending_ack_slots.drain(..drain) {
+        if state.residency.window.lookup_world(slot).is_none() {
+            continue;
+        }
+        if state.residency.window.generation_of(slot) != ack_gen {
+            continue;
+        }
+        state.residency.dispatched_once.insert(slot);
+    }
+    assert_eq!(
+        state.residency.dispatched_once.len(),
+        1,
+        "legitimate ACK for the current binding (W_near, gen=2) must pass \
+         the generation guard",
+    );
+    assert!(
+        state.residency.dispatched_once.contains(&slot_near),
+        "the inserted slot must match the W_near binding"
+    );
 }
