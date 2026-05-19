@@ -21,8 +21,15 @@ Diagnose and fix the bug where voxels become 2× coarser at distance from origin
 - [x] Architectural Q&A (mode + scope)
 - [x] Context bundle (`01-context.md`)
 - [x] Checkpoint commit `fc97cec` (pre-consolidated dispatch)
-- [x] Consolidated dispatch (design + self-review + impl + log in `05-consolidated-log.md`); build + lib tests PASS
-- [ ] User visual check on `cargo run --release --bin bevy-naadf -- --grid-preset procedural-streaming` (the verification surface for this symptom, per CLAUDE.md "the user does the live visual check")
+- [x] Consolidated dispatch v1 — precision Shape A-lite (`05-consolidated-log.md`); build + lib tests PASS
+- [x] User live visual check on precision fix — **FALSIFIED**: no visible change in symptom
+- [x] Diagnostic v2 (`07-diagnosis-v2.md`) — wrong symptom fit; deferred residency check
+- [x] E2e gate authoring (`08-e2e-gate-walkback.md`) — 12 PNG captures across 4 distances
+- [x] User visual verification of captures — confirmed (a) precision wall actually at ~5M not designed ~50M; (b) walkback-staleness is a separate bug present at ALL distances incl. 50k where precision can't be involved; (c) spawn-initial non-determinism is a gate bug
+- [x] Diagnostic v3 (`09-diagnosis-v3-walkback.md`) — root cause found: `apply_dispatch_acks` missing the bound-state guard that `composition_tests.rs:215-217` simulation already has
+- [x] Checkpoint commit `14c3748` (pre-fix dispatch)
+- [ ] Consolidated fix dispatch — walk-back generation tag + gate warmup budget bump (`10-consolidated-fix.md`)
+- [ ] User re-runs e2e gate + live binary; visual verification of fix
 
 ## User-decided constraints
 - **Scope:** precision-only at the cast site. Do NOT touch residency/eviction. The "never returns to fine" symptom is presumed to resolve as a side-effect once seg_origin's contribution to noise is precision-correct (slots near origin re-admit with small seg_origin → no aliasing → fine voxels).

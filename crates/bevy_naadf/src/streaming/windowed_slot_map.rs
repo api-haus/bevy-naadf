@@ -102,6 +102,16 @@ pub struct WindowedSlotMap {
     /// **This is the buffer the GPU uploads each frame.** Layout is fixed
     /// by [`Self::pack`] and is byte-identical between Rust and WGSL.
     indirection: Vec<u32>,
+
+    /// farlands-precision Phase 10 — per-slot binding-generation counter
+    /// (`docs/orchestrate/farlands-precision/10-consolidated-fix.md`). Bumped
+    /// by every successful `allocate_and_bind`; consulted by
+    /// `apply_dispatch_acks` to drop stale ACKs that arrive after the slot
+    /// has been re-bound to a different world segment. Length == capacity;
+    /// initial value 0 (reserved as "never bound"). Wrapping u32 add on
+    /// rebind — wrap requires > 10^9 rebinds per slot, far past any
+    /// realistic session length.
+    generations: Vec<u32>,
 }
 
 impl WindowedSlotMap {
@@ -125,6 +135,7 @@ impl WindowedSlotMap {
             origin: IVec3::ZERO,
             window_size,
             indirection: vec![EMPTY_SLOT; capacity],
+            generations: vec![0u32; capacity],
         }
     }
 
@@ -184,6 +195,21 @@ impl WindowedSlotMap {
         self.free_list.len() as u32
     }
 
+    /// farlands-precision Phase 10 — current binding-generation counter for
+    /// `slot`. Bumped by every `allocate_and_bind`; never decremented.
+    /// Returns 0 for slots that have never been bound (the initial value).
+    ///
+    /// Used by `apply_dispatch_acks` to discriminate "ACK for current
+    /// binding" (gen matches) from "ACK for stale prior binding"
+    /// (gen mismatch — drop). See
+    /// `docs/orchestrate/farlands-precision/10-consolidated-fix.md`.
+    pub fn generation_of(&self, slot: SlotIndex) -> u32 {
+        self.generations
+            .get(slot.0 as usize)
+            .copied()
+            .unwrap_or(0)
+    }
+
     // --- atomic mutators (`&mut self`) -----------------------------------
 
     /// Atomically pop a free slot from the pool AND bind it to `world_seg`.
@@ -193,13 +219,24 @@ impl WindowedSlotMap {
     /// - `world_seg` is already bound to some slot;
     /// - `world_seg` lies outside the current window (`!is_in_window`).
     ///
-    /// On `Some(slot)`: the slot has been removed from the free list, the
-    /// bidirectional mapping records `world_seg ↔ slot`, and
-    /// `indirection[pack(local_of(world_seg))]` is `slot.0`.
+    /// On `Some((slot, generation))`: the slot has been removed from the
+    /// free list, the bidirectional mapping records `world_seg ↔ slot`,
+    /// `indirection[pack(local_of(world_seg))]` is `slot.0`, and the
+    /// per-slot generation counter has been incremented (wrapping u32 add).
+    /// The returned generation matches the slot's current
+    /// [`Self::generation_of`] post-bind. Callers (the residency driver +
+    /// the cross-world ACK accumulator) propagate the generation to the
+    /// producer node, which echoes it back on submit; `apply_dispatch_acks`
+    /// then validates the slot's current generation against the ACK's
+    /// generation to drop stale ACKs for re-bound slots (farlands-precision
+    /// Phase 10).
     ///
     /// **All-or-nothing.** There is no observable intermediate state where
     /// the slot is popped but not bound.
-    pub fn allocate_and_bind(&mut self, world_seg: WorldSegmentPos) -> Option<SlotIndex> {
+    pub fn allocate_and_bind(
+        &mut self,
+        world_seg: WorldSegmentPos,
+    ) -> Option<(SlotIndex, u32)> {
         // Pre-flight: validate every failure mode BEFORE touching the pool.
         if !self.is_in_window(world_seg) {
             return None;
@@ -231,10 +268,17 @@ impl WindowedSlotMap {
         let idx = self.pack(local);
         self.indirection[idx as usize] = slot.0;
 
+        // farlands-precision Phase 10 — bump the per-slot binding generation.
+        // Wrapping u32 add: wrap requires > 4×10^9 rebinds of the same slot,
+        // which at any realistic camera-segment-crossing cadence is on the
+        // order of decades of continuous play.
+        let gen = self.generations[slot.0 as usize].wrapping_add(1);
+        self.generations[slot.0 as usize] = gen;
+
         #[cfg(debug_assertions)]
         self.audit_invariants();
 
-        Some(slot)
+        Some((slot, gen))
     }
 
     /// Atomically unbind `world_seg` AND return its slot to the free pool.
@@ -428,6 +472,11 @@ impl WindowedSlotMap {
             cap,
             "I1: indirection length must equal capacity"
         );
+        debug_assert_eq!(
+            self.generations.len(),
+            cap,
+            "I1: generations length must equal capacity"
+        );
 
         // I2 — pool + bound = capacity. With the Phase 2.14.b atomic API
         // (`allocate_and_bind` / `free_segment` / callback-based `set_origin`),
@@ -552,7 +601,7 @@ mod tests {
             let lx = i % wx;
             let lz = i / wx;
             let w = WorldSegmentPos(IVec3::new(lx, 0, lz));
-            let slot = m.allocate_and_bind(w).expect("allocate_and_bind");
+            let (slot, _gen) = m.allocate_and_bind(w).expect("allocate_and_bind");
             let _ = slot;
             out.push(w);
         }
@@ -577,8 +626,10 @@ mod tests {
         let mut m = WindowedSlotMap::new(standard_window());
         for expected in 0..5u32 {
             let w = WorldSegmentPos(IVec3::new(expected as i32, 0, 0));
-            let s = m.allocate_and_bind(w).expect("slot");
+            let (s, gen) = m.allocate_and_bind(w).expect("slot");
             assert_eq!(s, SlotIndex(expected));
+            // farlands-precision Phase 10 — fresh bind bumps gen 0 → 1.
+            assert_eq!(gen, 1, "first bind of slot must produce gen=1");
         }
     }
 
@@ -635,7 +686,7 @@ mod tests {
     fn allocate_and_bind_updates_indirection() {
         let mut m = WindowedSlotMap::new(standard_window());
         let w = WorldSegmentPos(IVec3::new(3, 1, 5));
-        let slot = m.allocate_and_bind(w).expect("slot 0");
+        let (slot, _gen) = m.allocate_and_bind(w).expect("slot 0");
         let idx = m.pack(IVec3::new(3, 1, 5));
         assert_eq!(m.indirection_buffer()[idx as usize], slot.0);
     }
@@ -645,7 +696,7 @@ mod tests {
     fn allocate_and_bind_round_trip_via_lookup() {
         let mut m = WindowedSlotMap::new(standard_window());
         let w = WorldSegmentPos(IVec3::new(2, 0, 7));
-        let slot = m.allocate_and_bind(w).expect("slot 0");
+        let (slot, _gen) = m.allocate_and_bind(w).expect("slot 0");
         assert_eq!(m.lookup_slot(w), Some(slot));
         assert_eq!(m.lookup_world(slot), Some(w));
     }
@@ -658,7 +709,7 @@ mod tests {
     fn free_segment_clears_indirection() {
         let mut m = WindowedSlotMap::new(standard_window());
         let w = WorldSegmentPos(IVec3::new(4, 1, 9));
-        let slot = m.allocate_and_bind(w).expect("slot 0");
+        let (slot, _gen) = m.allocate_and_bind(w).expect("slot 0");
         let local = m.local_of(w);
         let idx = m.pack(local);
         assert_eq!(m.indirection_buffer()[idx as usize], slot.0);
@@ -678,7 +729,7 @@ mod tests {
     fn free_segment_returns_slot_and_pushes_to_pool() {
         let mut m = WindowedSlotMap::new(standard_window());
         let w = WorldSegmentPos(IVec3::new(1, 0, 1));
-        let slot = m.allocate_and_bind(w).expect("slot");
+        let (slot, _gen) = m.allocate_and_bind(w).expect("slot");
         let before_free = m.free_count();
         let returned = m.free_segment(w).expect("slot returned");
         assert_eq!(returned, slot);
@@ -727,7 +778,7 @@ mod tests {
         let mut pairs: Vec<(WorldSegmentPos, SlotIndex)> = Vec::new();
         for x in 0..5 {
             let w = WorldSegmentPos(IVec3::new(x, 0, 0));
-            let s = m.allocate_and_bind(w).expect("slot");
+            let (s, _gen) = m.allocate_and_bind(w).expect("slot");
             pairs.push((w, s));
         }
         let mut evicted: Vec<(WorldSegmentPos, SlotIndex)> = Vec::new();
@@ -802,7 +853,7 @@ mod tests {
     fn allocate_and_bind_returns_none_on_double_bind_world() {
         let mut m = WindowedSlotMap::new(standard_window());
         let w = WorldSegmentPos(IVec3::new(1, 0, 1));
-        let s1 = m.allocate_and_bind(w).expect("first bind");
+        let (s1, _gen) = m.allocate_and_bind(w).expect("first bind");
         let before_free = m.free_count();
         // Second bind of the SAME world segment must return None and not
         // touch the pool.

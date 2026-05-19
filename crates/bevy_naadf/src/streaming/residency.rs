@@ -68,9 +68,19 @@ pub struct Residency {
     /// indirection table. Replaces the previous `slot_to_world` / `world_to_slot`
     /// / `slot_state` triple. See `windowed_slot_map.rs`.
     pub window: WindowedSlotMap,
-    /// Per-frame admissions (world-segment pos, slot it was assigned to) —
-    /// drained by the render-world dispatch each frame.
-    pub admissions_this_frame: Vec<(WorldSegmentPos, SlotIndex)>,
+    /// Per-frame admissions (world-segment pos, slot it was assigned to,
+    /// **binding-generation counter** at the moment Pass 3 bound the slot)
+    /// — drained by the render-world dispatch each frame.
+    ///
+    /// farlands-precision Phase 10
+    /// (`docs/orchestrate/farlands-precision/10-consolidated-fix.md`): the
+    /// generation is propagated through `extract_streaming_state` →
+    /// `naadf_gpu_producer_node` → `push_dispatched_once_ack(slot, gen)` so
+    /// that `apply_dispatch_acks` can discriminate ACKs for the current
+    /// binding from stale ACKs for a prior binding of the same slot
+    /// (the slot may have been evicted + re-bound between the producer's
+    /// submit and the ACK drain).
+    pub admissions_this_frame: Vec<(WorldSegmentPos, SlotIndex, u32)>,
     /// Per-frame evictions (the slot that just became Empty). The eviction
     /// path doesn't currently re-issue W2 records — Phase 2 evictions just
     /// mark the slot Empty and the per-frame bounds chain refresh accounts for
@@ -637,10 +647,20 @@ pub fn residency_driver(
     // upstream by the `is_in_window` window bounds + the `resident` set
     // diff at Pass 2).
     for w in pending {
-        let Some(slot) = residency.window.allocate_and_bind(w) else {
+        let Some((slot, _gen)) = residency.window.allocate_and_bind(w) else {
             // No empty slots left this frame — leave the rest for the next
             // tick (they'll re-enter `pending` because the target set still
             // includes them).
+            //
+            // farlands-precision Phase 10: the generation returned by
+            // `allocate_and_bind` is bumped here but not directly captured
+            // — `process_pending_admissions` below re-reads
+            // `window.generation_of(slot)` at the push site so each slot
+            // pushed onto `admissions_this_frame` carries its own current
+            // generation. Reading via `generation_of` rather than carrying
+            // the gen through this Pass-3 closure into Pass 4 is safe
+            // because no mutator touches `generations` between Pass 3 and
+            // Pass 4 (both inside the same system invocation).
             break;
         };
         // streaming-world Phase 2.12 (`02e-design-phase-2-12.md` § B,
@@ -734,7 +754,14 @@ fn process_pending_admissions(residency: &mut Residency) {
     candidates.sort_by_key(|c| c.2);
 
     for (slot, world, _dsq) in candidates.into_iter().take(cap) {
-        residency.admissions_this_frame.push((world, slot));
+        // farlands-precision Phase 10 — capture the slot's CURRENT
+        // binding generation at the moment of pushing onto
+        // `admissions_this_frame`. The producer node echoes this value
+        // back via `push_dispatched_once_ack(slot, gen)` at submit time;
+        // `apply_dispatch_acks` drops ACKs whose generation no longer
+        // matches the slot's current binding (evict + re-bind race).
+        let gen = residency.window.generation_of(slot);
+        residency.admissions_this_frame.push((world, slot, gen));
         // streaming-world Phase 2.13
         // (`docs/orchestrate/streaming-world/03r-diagnosis-cold-start-gap.md`
         // MUST-1) — the previous `residency.dispatched_once.insert(slot)`
@@ -772,7 +799,21 @@ fn process_pending_admissions(residency: &mut Residency) {
 /// steady-state; up to ~24 across cold-start). Early-returns when the
 /// `Residency` resource is missing (non-streaming presets).
 pub fn apply_dispatch_acks(residency: Option<ResMut<Residency>>) {
-    let acks: Vec<SlotIndex> = match super::noise_dispatch::PENDING_DISPATCHED_ONCE_SLOTS
+    // farlands-precision Phase 10
+    // (`docs/orchestrate/farlands-precision/10-consolidated-fix.md`) — ACK
+    // entries now carry the slot's binding generation at the moment of
+    // dispatch. We accept the ACK iff:
+    //
+    //   (1) the slot is still bound to SOME world segment (i.e.
+    //       `lookup_world(slot).is_some()`), AND
+    //   (2) the slot's current binding generation equals the ACK's
+    //       generation.
+    //
+    // If either check fails the ACK is dropped silently — the slot has
+    // been evicted (1) or evicted-and-re-bound (2) since the producer
+    // submitted; the new binding owns its own dispatch lifecycle and will
+    // produce its own ACK.
+    let acks: Vec<(SlotIndex, u32)> = match super::noise_dispatch::PENDING_DISPATCHED_ONCE_SLOTS
         .lock()
     {
         Ok(mut acc) => std::mem::take(&mut *acc),
@@ -784,7 +825,15 @@ pub fn apply_dispatch_acks(residency: Option<ResMut<Residency>>) {
     let Some(mut residency) = residency else {
         return;
     };
-    for slot in acks {
+    for (slot, ack_gen) in acks {
+        // Guard 1: slot must still be bound (current binding != None).
+        if residency.window.lookup_world(slot).is_none() {
+            continue;
+        }
+        // Guard 2: slot's current binding generation must match the ACK.
+        if residency.window.generation_of(slot) != ack_gen {
+            continue;
+        }
         residency.dispatched_once.insert(slot);
     }
 }
@@ -937,7 +986,7 @@ mod tests {
         for sx in 0..WORLD_SIZE_IN_SEGMENTS.x as i32 {
             for sy in 0..WORLD_SIZE_IN_SEGMENTS.y as i32 {
                 for sz in 0..WORLD_SIZE_IN_SEGMENTS.z as i32 {
-                    let slot = residency
+                    let (slot, _gen) = residency
                         .window
                         .allocate_and_bind(WorldSegmentPos(IVec3::new(sx, sy, sz)))
                         .expect("slot");
@@ -972,7 +1021,7 @@ mod tests {
         // Plant 12 bound segments — more than 1 frame's budget so we
         // observe the drain over multiple cycles.
         for slot_i in 0..12u32 {
-            let _s = residency
+            let _ = residency
                 .window
                 .allocate_and_bind(WorldSegmentPos(IVec3::new(slot_i as i32, 0, 0)))
                 .expect("slot");
@@ -1007,7 +1056,14 @@ mod tests {
             // we collapse the round-trip — the invariant is that an
             // ack'd slot stops being picked, not that the round-trip
             // takes a particular number of ticks).
-            for (_, slot) in &residency.admissions_this_frame {
+            // farlands-precision Phase 10: admissions_this_frame is now a
+            // triple `(world, slot, gen)`; this test simulates ack arrival
+            // by inserting into `dispatched_once` directly (bypassing
+            // `apply_dispatch_acks`), so the generation is not consulted
+            // here — the slot-only insert mirrors the post-guard behaviour
+            // when the ACK passes both `lookup_world.is_some()` and
+            // `generation_of(slot) == ack_gen`.
+            for (_, slot, _gen) in &residency.admissions_this_frame {
                 residency.dispatched_once.insert(*slot);
             }
             let now_count = count_generating(&residency);
