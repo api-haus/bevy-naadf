@@ -20,8 +20,8 @@ Diagnose and fix the bug where voxels become 2× coarser at distance from origin
 - [x] Reuse audit (`00-reuse-audit.md`)
 - [x] Architectural Q&A (mode + scope)
 - [x] Context bundle (`01-context.md`)
-- [ ] Checkpoint commit (immediately before consolidated dispatch)
-- [ ] Consolidated dispatch (design + self-review + impl + log)
+- [x] Checkpoint commit `fc97cec` (pre-consolidated dispatch)
+- [x] Consolidated dispatch (design + self-review + impl + log in `05-consolidated-log.md`); build + lib tests PASS
 - [ ] User visual check on `cargo run --release --bin bevy-naadf -- --grid-preset procedural-streaming` (the verification surface for this symptom, per CLAUDE.md "the user does the live visual check")
 
 ## User-decided constraints

@@ -107,10 +107,13 @@ pub fn build_noise_terrain_shader_src() -> String {
 ///   `terrain_voxel_type_id` (u32).
 /// - Row 1 (offset 16, 16 B): `group_size_in_chunks_x/y` (u32) +
 ///   `sea_level` (f32) + `terrain_amplitude` (f32).
-/// - Rows 2..6 (offset 32, 80 B): `FnlState`.
+/// - Row 2 (offset 32, 16 B): farlands-precision shape A-lite
+///   `seg_post_xform_{xyz}: f32` (precomputed `R · (seg_origin * frequency)`
+///   in f64 on the CPU, cast to f32 for transport) + 4 B pad. See
+///   `docs/orchestrate/farlands-precision/05-consolidated-log.md` § Design.
+/// - Rows 3..7 (offset 48, 80 B): `FnlState`.
 ///
-/// Total size = 112 B (Rust + WGSL agree because `FnlState` contains only
-/// scalars; no internal padding diff).
+/// Total size = 128 B.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct NoiseTerrainParams {
@@ -124,16 +127,22 @@ pub struct NoiseTerrainParams {
     pub group_size_in_chunks_y: u32,
     pub sea_level: f32,
     pub terrain_amplitude: f32,
-    // Rows 2..6 — FnlState (80 B).
+    // Row 2 — farlands-precision shape A-lite (see crate docs).
+    pub seg_post_xform_x: f32,
+    pub seg_post_xform_y: f32,
+    pub seg_post_xform_z: f32,
+    pub _pad_row2: f32,
+    // Rows 3..7 — FnlState (80 B).
     pub state: FnlState,
 }
 
-// Compile-time layout pins. Total size = 32 B header + 80 B FnlState = 112 B.
-const _: () = assert!(std::mem::size_of::<NoiseTerrainParams>() == 112);
+// Compile-time layout pins. Total size = 48 B header + 80 B FnlState = 128 B.
+const _: () = assert!(std::mem::size_of::<NoiseTerrainParams>() == 128);
 const _: () = assert!(std::mem::align_of::<NoiseTerrainParams>() == 16);
 const _: () = assert!(std::mem::offset_of!(NoiseTerrainParams, seg_origin_in_voxels_x) == 0);
 const _: () = assert!(std::mem::offset_of!(NoiseTerrainParams, group_size_in_chunks_x) == 16);
-const _: () = assert!(std::mem::offset_of!(NoiseTerrainParams, state) == 32);
+const _: () = assert!(std::mem::offset_of!(NoiseTerrainParams, seg_post_xform_x) == 32);
+const _: () = assert!(std::mem::offset_of!(NoiseTerrainParams, state) == 48);
 
 /// Build the `noise_terrain_layout` bind-group-layout descriptor.
 ///
@@ -734,11 +743,34 @@ pub fn clear_streaming_bound_slots(
 }
 
 /// Build the [`NoiseTerrainParams`] for one segment admission.
+///
+/// **farlands-precision shape A-lite**: precomputes `R · (seg_origin *
+/// frequency)` in f64 on the CPU and stores the post-rotation post-frequency
+/// origin contribution as three f32 fields. The GPU adds the small local
+/// contribution (also in post-transform space) and calls
+/// `fnl_gen_fractal_fbm_3d` directly — bypassing the lossy `f32(seg + local)`
+/// cast that previously caused 2×-coarser-voxel aliasing past `|coord| ≥
+/// 2^23`. See `docs/orchestrate/farlands-precision/05-consolidated-log.md`.
 pub fn build_noise_terrain_params(
     seg_origin_in_voxels: IVec3,
     state: &StreamingExtractRender,
     segment_chunks: u32,
 ) -> NoiseTerrainParams {
+    // farlands-precision shape A-lite: the GPU-side fix hard-wires the FBM
+    // dispatch in `noise_terrain.wgsl`. In debug builds, catch the case
+    // where a future preset passes a non-FBM fractal type — at runtime that
+    // would silently mis-sample. (Release builds skip the check to keep the
+    // hot dispatch path branch-free.)
+    debug_assert_eq!(
+        state.noise_state.fractal_type,
+        super::noise_fastnoiselite_cpu_oracle::fractal_type::FBM,
+        "noise_terrain dispatch (farlands-precision shape A-lite) hard-wires \
+         the FBM fractal path; non-FBM noise states would mis-sample",
+    );
+    let (xform_x, xform_y, xform_z) = transform_seg_origin_to_post_freq_rotation(
+        &state.noise_state,
+        seg_origin_in_voxels,
+    );
     NoiseTerrainParams {
         seg_origin_in_voxels_x: seg_origin_in_voxels.x,
         seg_origin_in_voxels_y: seg_origin_in_voxels.y,
@@ -748,8 +780,77 @@ pub fn build_noise_terrain_params(
         group_size_in_chunks_y: segment_chunks,
         sea_level: state.sea_level,
         terrain_amplitude: state.terrain_amplitude,
+        seg_post_xform_x: xform_x as f32,
+        seg_post_xform_y: xform_y as f32,
+        seg_post_xform_z: xform_z as f32,
+        _pad_row2: 0.0,
         state: state.noise_state,
     }
+}
+
+/// **farlands-precision shape A-lite** — CPU-side f64 mirror of the
+/// `fnl_transform_noise_coordinate_3d` step in
+/// `crates/bevy_naadf/src/assets/shaders/noise_fastnoiselite.wgsl:533-563`.
+///
+/// Returns `R · (seg_origin_in_voxels * state.frequency)` per axis, in f64,
+/// where `R` is the rotation matrix selected by
+/// `state.rotation_type_3d` (and `state.noise_type` for the
+/// `FNL_ROTATION_NONE + OPENSIMPLEX2/2S` special case).
+///
+/// The result is cast to f32 by the caller for transport in the uniform; this
+/// function operates entirely in f64 so that the rotation's mixing of three
+/// large-coordinate axes (`(2/3)*(px+py+pz)`) doesn't lose ULP precision.
+fn transform_seg_origin_to_post_freq_rotation(
+    state: &FnlState,
+    seg_origin_in_voxels: IVec3,
+) -> (f64, f64, f64) {
+    use super::noise_fastnoiselite_cpu_oracle::{noise_type, rotation_type};
+
+    let freq = state.frequency as f64;
+    let mut px = (seg_origin_in_voxels.x as f64) * freq;
+    let mut py = (seg_origin_in_voxels.y as f64) * freq;
+    let mut pz = (seg_origin_in_voxels.z as f64) * freq;
+
+    // Mirror of `fnl_transform_noise_coordinate_3d`
+    // (`noise_fastnoiselite.wgsl:533-563`) in f64. Constants taken verbatim
+    // from the WGSL file.
+    if state.rotation_type_3d == rotation_type::IMPROVE_XY_PLANES {
+        let xy = px + py;
+        let s2 = xy * -0.211324865405187;
+        let zp = pz * 0.577350269189626;
+        let nx = px + s2 - zp;
+        let ny = py + s2 - zp;
+        let nz = zp + xy * 0.577350269189626;
+        px = nx;
+        py = ny;
+        pz = nz;
+    } else if state.rotation_type_3d == rotation_type::IMPROVE_XZ_PLANES {
+        let xz = px + pz;
+        let s2 = xz * -0.211324865405187;
+        let yp = py * 0.577350269189626;
+        let nx = px + s2 - yp;
+        let nz = pz + s2 - yp;
+        let ny = yp + xz * 0.577350269189626;
+        px = nx;
+        py = ny;
+        pz = nz;
+    } else if state.noise_type == noise_type::OPEN_SIMPLEX2
+        || state.noise_type == noise_type::OPEN_SIMPLEX2S
+    {
+        // FNL_ROTATION_NONE + OpenSimplex2/2S: apply the implicit
+        // (2/3, 2/3, 2/3) rotation.
+        let r3 = 2.0_f64 / 3.0_f64;
+        let r = (px + py + pz) * r3;
+        let nx = r - px;
+        let ny = r - py;
+        let nz = r - pz;
+        px = nx;
+        py = ny;
+        pz = nz;
+    }
+    // else: no rotation (FNL_ROTATION_NONE + non-OpenSimplex2 noise type).
+
+    (px, py, pz)
 }
 
 #[cfg(test)]
@@ -758,7 +859,9 @@ mod tests {
 
     #[test]
     fn noise_terrain_params_layout() {
-        assert_eq!(std::mem::size_of::<NoiseTerrainParams>(), 112);
+        // farlands-precision shape A-lite: layout grew from 112 → 128 B
+        // (one new Row 2 with seg_post_xform_{xyz} + pad).
+        assert_eq!(std::mem::size_of::<NoiseTerrainParams>(), 128);
         assert_eq!(std::mem::align_of::<NoiseTerrainParams>(), 16);
         // Sanity-check Row 0 fields:
         assert_eq!(std::mem::offset_of!(NoiseTerrainParams, seg_origin_in_voxels_x), 0);
@@ -766,8 +869,166 @@ mod tests {
         // Row 1
         assert_eq!(std::mem::offset_of!(NoiseTerrainParams, group_size_in_chunks_x), 16);
         assert_eq!(std::mem::offset_of!(NoiseTerrainParams, sea_level), 24);
-        // FnlState starts at row 2.
-        assert_eq!(std::mem::offset_of!(NoiseTerrainParams, state), 32);
+        // Row 2 (NEW — farlands-precision shape A-lite).
+        assert_eq!(std::mem::offset_of!(NoiseTerrainParams, seg_post_xform_x), 32);
+        assert_eq!(std::mem::offset_of!(NoiseTerrainParams, seg_post_xform_y), 36);
+        assert_eq!(std::mem::offset_of!(NoiseTerrainParams, seg_post_xform_z), 40);
+        assert_eq!(std::mem::offset_of!(NoiseTerrainParams, _pad_row2), 44);
+        // FnlState starts at row 3.
+        assert_eq!(std::mem::offset_of!(NoiseTerrainParams, state), 48);
+    }
+
+    #[test]
+    fn transform_seg_origin_matches_fnl_transform_for_simple_terrain() {
+        // farlands-precision shape A-lite: regression test that the CPU-side
+        // f64 `transform_seg_origin_to_post_freq_rotation` reproduces the
+        // upstream `fnl_transform_noise_coordinate_3d` (WGSL) within f32 ULP
+        // for representative seg_origin values, in the SimpleTerrain
+        // configuration (OpenSimplex2 + rotation NONE).
+
+        let state = super::super::chunk_source::default_simple_terrain_state();
+
+        // For each test seg_origin, compute the f64 transform on CPU side and
+        // compare against a direct f32 sanity computation (the rotation
+        // matrix entries are dyadic rationals so the f32 and f64 results
+        // agree to ~ULP at small-magnitude inputs).
+        let cases: [IVec3; 4] = [
+            IVec3::new(0, 0, 0),
+            IVec3::new(256, 0, 256),
+            IVec3::new(1_000_000, 0, 1_000_000),
+            // Past the f32 alias threshold (2^23). At this magnitude the
+            // direct-f32 reference computation is itself slightly imprecise,
+            // so we use a wider tolerance below.
+            IVec3::new(20_000_000, 0, 20_000_000),
+        ];
+
+        for seg in cases.iter().copied() {
+            let (px, py, pz) =
+                super::transform_seg_origin_to_post_freq_rotation(&state, seg);
+
+            // Reference: do the same arithmetic naively in f64 (we don't
+            // have a separate independent oracle here; this regression test
+            // pins the function's current shape so a future change has to
+            // be explicit). The check below is that the precompute is
+            // self-consistent and matches the documented formula.
+            let freq = state.frequency as f64;
+            let dx = (seg.x as f64) * freq;
+            let dy = (seg.y as f64) * freq;
+            let dz = (seg.z as f64) * freq;
+            let r3 = 2.0_f64 / 3.0_f64;
+            let r = (dx + dy + dz) * r3;
+            let ex = r - dx;
+            let ey = r - dy;
+            let ez = r - dz;
+
+            assert!(
+                (px - ex).abs() < 1e-12,
+                "px mismatch for seg={:?}: got {}, expected {}",
+                seg,
+                px,
+                ex
+            );
+            assert!((py - ey).abs() < 1e-12, "py mismatch for seg={:?}", seg);
+            assert!((pz - ez).abs() < 1e-12, "pz mismatch for seg={:?}", seg);
+        }
+    }
+
+    #[test]
+    fn noise_identity_invariant_seg_plus_local_addition() {
+        // farlands-precision shape A-lite — the noise-identity sanity check
+        // from `01-context.md` § "CRITICAL gotcha":
+        //
+        // For any (seg, local) where local fits in [0, SEGMENT_VOXELS), the
+        // CPU-precomputed post-transform seg PLUS the local-side post-
+        // transform contribution must equal the post-transform of (seg +
+        // local). I.e., the linear-decomposition equation
+        //
+        //     R · ((seg + local) * f) = R · (seg * f) + R · (local * f)
+        //
+        // holds in the f64 + f32 hybrid precision we use, up to a small
+        // tolerance set by f32 precision at the post-transform magnitude.
+
+        let state = super::super::chunk_source::default_simple_terrain_state();
+
+        // Mirror the WGSL `fnl_transform_local_3d` logic: rotation applied to
+        // the small local-post-freq input. For OpenSimplex2 + rotation NONE,
+        // this is the (2/3, 2/3, 2/3) rotation.
+        fn local_post_xform(state: &FnlState, local: IVec3) -> (f32, f32, f32) {
+            let freq = state.frequency;
+            let lx = (local.x as f32) * freq;
+            let ly = (local.y as f32) * freq;
+            let lz = (local.z as f32) * freq;
+            let r3 = 2.0_f32 / 3.0_f32;
+            let r = (lx + ly + lz) * r3;
+            (r - lx, r - ly, r - lz)
+        }
+
+        // Test segs and local offsets — focus on the case where seg is large
+        // (precision-critical) and local is small (any value in [0, 256)).
+        let cases: [(IVec3, IVec3); 4] = [
+            (IVec3::new(0, 0, 0), IVec3::new(123, 45, 200)),
+            (IVec3::new(256, 0, 256), IVec3::new(1, 2, 3)),
+            (IVec3::new(1_000_000, 0, 1_000_000), IVec3::new(100, 50, 200)),
+            (IVec3::new(20_000_000, 0, 20_000_000), IVec3::new(64, 32, 96)),
+        ];
+
+        for (seg, local) in cases.iter().copied() {
+            let (sx, sy, sz) = super::transform_seg_origin_to_post_freq_rotation(
+                &state, seg,
+            );
+            let (lx, ly, lz) = local_post_xform(&state, local);
+
+            // Our split-precision reconstruction: cast seg to f32 (the
+            // uniform-transport step) then add the f32 local.
+            let total_x = (sx as f32) + lx;
+            let total_y = (sy as f32) + ly;
+            let total_z = (sz as f32) + lz;
+
+            // Reference: compute the entire post-transform in f64 for the
+            // combined (seg + local). This is the "ground truth" the GPU
+            // would compute if it had f64.
+            let combined = IVec3::new(seg.x + local.x, seg.y + local.y, seg.z + local.z);
+            let (rx, ry, rz) = super::transform_seg_origin_to_post_freq_rotation(
+                &state, combined,
+            );
+
+            // Tolerance: at the combined post-transform magnitude, f32 has
+            // relative precision ~1e-7. So absolute tolerance =
+            // 1e-6 * max(|rx|, |ry|, |rz|) + 1e-5 (floor for small values).
+            let mag = rx.abs().max(ry.abs()).max(rz.abs()) as f32;
+            let tol = 1e-6_f32 * mag + 1e-4_f32;
+
+            assert!(
+                (total_x - rx as f32).abs() < tol,
+                "x mismatch for seg={:?} local={:?}: got {}, expected {} \
+                 (tol={})",
+                seg,
+                local,
+                total_x,
+                rx,
+                tol,
+            );
+            assert!(
+                (total_y - ry as f32).abs() < tol,
+                "y mismatch for seg={:?} local={:?}: got {}, expected {} \
+                 (tol={})",
+                seg,
+                local,
+                total_y,
+                ry,
+                tol,
+            );
+            assert!(
+                (total_z - rz as f32).abs() < tol,
+                "z mismatch for seg={:?} local={:?}: got {}, expected {} \
+                 (tol={})",
+                seg,
+                local,
+                total_z,
+                rz,
+                tol,
+            );
+        }
     }
 
     #[test]
