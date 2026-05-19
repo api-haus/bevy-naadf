@@ -128,6 +128,29 @@ pub const FARLANDS_SETTLE_STABLE_TICKS: u32 = 4;
 /// Sub-directory under `target/e2e-screenshots/` for this gate's output.
 pub const FARLANDS_DIR: &str = "farlands-walkback";
 
+/// **farlands-precision Phase 11 (SSIM automation)** — SSIM PASS threshold
+/// for the gate's automated walkback-identity + cold-start-determinism
+/// checks. 0.9 = "nearly identical" per the brief; the SSIM call uses
+/// `image_compare::Algorithm::MSSIMSimple` (multi-scale SSIM) which is
+/// the same algorithm two sibling gates (`vox_gpu_oracle`,
+/// `streaming_framebuffer_diff`) already use.
+///
+/// Two check kinds derive from the 12 captured PNGs:
+///
+/// - **Walkback identity** (4 checks): per distance `D ∈ FARLANDS_DISTANCES`,
+///   `SSIM(dist-D/01-spawn-initial, dist-D/03-spawn-after-walkback)`. Both
+///   captures share the spawn camera pose; should be identical iff the
+///   teleport-and-return cycle does not leak stale residency state.
+/// - **Cold-start determinism** (6 checks = C(4,2)): pairwise
+///   `SSIM(dist-D_i/01-spawn-initial, dist-D_j/01-spawn-initial)` for every
+///   pair of distances. All four `01-spawn-initial` captures share the
+///   spawn pose; the per-distance run is supposed to inherit settled
+///   state, so they should be identical across runs.
+///
+/// Gate exits non-zero iff ANY of the 10 SSIM scores falls below this
+/// threshold.
+pub const FARLANDS_SSIM_THRESHOLD: f64 = 0.9;
+
 // ---------------------------------------------------------------------------
 // Latches reset on apply_defaults
 // ---------------------------------------------------------------------------
@@ -692,7 +715,7 @@ pub fn farlands_walkback_driver(
             state.settle_stable_ticks = 0;
         }
         FarlandsSubPhase::AllDone => {
-            // Final report.
+            // Capture-phase final report.
             println!(
                 "e2e_render --gate farlands-walkback: ALL DONE — captured {} \
                  distances × 3 PNGs each = {} target paths under \
@@ -705,8 +728,63 @@ pub fn farlands_walkback_driver(
             for note in &state.notes {
                 println!("  - {note}");
             }
-            outcome.gate_result = Some(Ok(()));
-            exit.write(AppExit::Success);
+
+            // farlands-precision Phase 11 — SSIM automation
+            // (`docs/orchestrate/farlands-precision/11-ssim-and-v1-diagnosis.md`).
+            // The 12 PNGs are on disk; compute the 10 SSIM checks
+            // off-disk so the verdict is reproducible by anyone who reads
+            // the same PNGs.
+            let mut checks: Vec<SsimCheck> = Vec::with_capacity(10);
+            checks.extend(compute_walkback_identity_checks());
+            checks.extend(compute_cold_start_determinism_checks());
+            println!(
+                "e2e_render --gate farlands-walkback: SSIM checks (threshold \
+                 {:.2}):",
+                FARLANDS_SSIM_THRESHOLD,
+            );
+            for c in &checks {
+                println!(
+                    "  SSIM {}: {:.4} (>= {:.2}) {}",
+                    c.label,
+                    c.score,
+                    c.threshold,
+                    if c.passed { "PASS" } else { "FAIL" },
+                );
+            }
+            let passed_n = checks.iter().filter(|c| c.passed).count();
+            let total_n = checks.len();
+            let any_fail = passed_n < total_n;
+            let worst = checks
+                .iter()
+                .min_by(|a, b| a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|c| format!("worst = {}: {:.4}", c.label, c.score))
+                .unwrap_or_else(|| "no checks computed".to_string());
+            println!(
+                "e2e_render --gate farlands-walkback: SSIM verdict — {}/{} \
+                 checks PASS; {}",
+                passed_n, total_n, worst,
+            );
+
+            if any_fail {
+                let failed: Vec<String> = checks
+                    .iter()
+                    .filter(|c| !c.passed)
+                    .map(|c| format!("{}={:.4}", c.label, c.score))
+                    .collect();
+                let summary = format!(
+                    "farlands-walkback SSIM FAIL — {}/{} below threshold {:.2}; \
+                     failing checks: {}",
+                    total_n - passed_n,
+                    total_n,
+                    FARLANDS_SSIM_THRESHOLD,
+                    failed.join(", "),
+                );
+                outcome.gate_result = Some(Err(summary));
+                exit.write(AppExit::error());
+            } else {
+                outcome.gate_result = Some(Ok(()));
+                exit.write(AppExit::Success);
+            }
             // Park the standard driver in Done (already there).
             e2e_state.phase = crate::e2e::driver::E2ePhase::Done;
             FARLANDS_MODE_ACTIVE.store(false, Ordering::SeqCst);
@@ -772,6 +850,126 @@ fn save_capture_or_log(
     }
 }
 
+// ---------------------------------------------------------------------------
+// farlands-precision Phase 11 — SSIM automation (`11-ssim-and-v1-diagnosis.md`)
+// ---------------------------------------------------------------------------
+
+/// One SSIM check produced post-capture; consumed by the gate's `AllDone`
+/// arm to compute the overall PASS/FAIL verdict.
+#[derive(Debug, Clone)]
+struct SsimCheck {
+    /// Human-readable label like `"walkback dist-50000"` or
+    /// `"cold-start dist-50000 vs dist-500000"`.
+    label: String,
+    /// SSIM score in `[-1, 1]`; 1 = identical. `image_compare`'s
+    /// `Similarity::score` is `f64`.
+    score: f64,
+    /// PASS threshold (currently `FARLANDS_SSIM_THRESHOLD` everywhere; carried
+    /// per-check to leave room for future per-distance tuning without changing
+    /// the print format).
+    threshold: f64,
+    /// `score >= threshold`. On load / SSIM-compute failure, `false` and the
+    /// label includes the error diagnostic.
+    passed: bool,
+}
+
+impl SsimCheck {
+    fn evaluate(label: String, score: f64) -> Self {
+        let threshold = FARLANDS_SSIM_THRESHOLD;
+        Self {
+            label,
+            score,
+            threshold,
+            passed: score >= threshold,
+        }
+    }
+
+    fn fail_with_diag(label: String, diag: String) -> Self {
+        Self {
+            label: format!("{label} [{diag}]"),
+            score: 0.0,
+            threshold: FARLANDS_SSIM_THRESHOLD,
+            passed: false,
+        }
+    }
+}
+
+/// Per-distance walkback identity check. For each `D` in `FARLANDS_DISTANCES`,
+/// compares the spawn-initial PNG to the spawn-after-walkback PNG (same camera
+/// pose; should be identical iff residency state correctly resets).
+fn compute_walkback_identity_checks() -> Vec<SsimCheck> {
+    let mut out = Vec::with_capacity(FARLANDS_DISTANCES.len());
+    for &d in FARLANDS_DISTANCES {
+        let p_initial = capture_png_path(d, CAPTURE_SPAWN_INITIAL);
+        let p_after = capture_png_path(d, CAPTURE_SPAWN_AFTER);
+        let label = format!("walkback dist-{d}");
+        match ssim_one_pair(&p_initial, &p_after) {
+            Ok(score) => out.push(SsimCheck::evaluate(label, score)),
+            Err(diag) => out.push(SsimCheck::fail_with_diag(label, diag)),
+        }
+    }
+    out
+}
+
+/// Cold-start determinism checks — pairwise across all four distances'
+/// `01-spawn-initial` captures (`C(4, 2) = 6` pairs). Each per-distance run
+/// is cold-started fresh; if the gate's cold-start drain converges to the
+/// same state across runs, all six pairs should be identical at the spawn
+/// pose.
+fn compute_cold_start_determinism_checks() -> Vec<SsimCheck> {
+    let mut out = Vec::with_capacity(6);
+    let distances = FARLANDS_DISTANCES;
+    for i in 0..distances.len() {
+        for j in (i + 1)..distances.len() {
+            let p_i = capture_png_path(distances[i], CAPTURE_SPAWN_INITIAL);
+            let p_j = capture_png_path(distances[j], CAPTURE_SPAWN_INITIAL);
+            let label = format!(
+                "cold-start dist-{} vs dist-{}",
+                distances[i], distances[j],
+            );
+            match ssim_one_pair(&p_i, &p_j) {
+                Ok(score) => out.push(SsimCheck::evaluate(label, score)),
+                Err(diag) => out.push(SsimCheck::fail_with_diag(label, diag)),
+            }
+        }
+    }
+    out
+}
+
+/// Load two PNGs and compute MSSIMSimple SSIM. Returns `Err(diag)` on any
+/// load / SSIM failure; the caller maps that to a FAIL check with `score = 0`.
+fn ssim_one_pair(a_path: &Path, b_path: &Path) -> Result<f64, String> {
+    let a_rgb = load_png_as_rgb(a_path)?;
+    let b_rgb = load_png_as_rgb(b_path)?;
+    if a_rgb.width() != b_rgb.width() || a_rgb.height() != b_rgb.height() {
+        return Err(format!(
+            "dimension mismatch: {}x{} ({}) vs {}x{} ({})",
+            a_rgb.width(),
+            a_rgb.height(),
+            a_path.display(),
+            b_rgb.width(),
+            b_rgb.height(),
+            b_path.display(),
+        ));
+    }
+    let sim = image_compare::rgb_similarity_structure(
+        &image_compare::Algorithm::MSSIMSimple,
+        &a_rgb,
+        &b_rgb,
+    )
+    .map_err(|e| format!("image_compare error: {e:?}"))?;
+    Ok(sim.score)
+}
+
+/// Load a PNG from disk and decode it as an `image::RgbImage`. Mirrors the
+/// load helper in `streaming_framebuffer_diff.rs:621` and
+/// `vox_gpu_oracle.rs:634` but inlined here to keep the gate's diff tight.
+fn load_png_as_rgb(path: &Path) -> Result<image::RgbImage, String> {
+    let img = image::open(path)
+        .map_err(|e| format!("image::open failed for {}: {e}", path.display()))?;
+    Ok(img.to_rgb8())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -811,5 +1009,33 @@ mod tests {
         // 50_000_000 still fits comfortably in i32.
         let p = far_world_pos(256.0, 50_000_000);
         assert_eq!(p.x, 2_048 + 50_000_000);
+    }
+
+    #[test]
+    fn ssim_check_passed_tracks_threshold() {
+        // farlands-precision Phase 11 — `SsimCheck::evaluate` must produce
+        // `passed = true` iff `score >= threshold`. This is the per-check
+        // primitive the gate's AllDone arm aggregates over.
+        let above = SsimCheck::evaluate("test".into(), FARLANDS_SSIM_THRESHOLD + 0.01);
+        let at = SsimCheck::evaluate("test".into(), FARLANDS_SSIM_THRESHOLD);
+        let below = SsimCheck::evaluate("test".into(), FARLANDS_SSIM_THRESHOLD - 0.01);
+        assert!(above.passed, "above-threshold must PASS");
+        assert!(at.passed, "at-threshold (inclusive) must PASS");
+        assert!(!below.passed, "below-threshold must FAIL");
+    }
+
+    #[test]
+    fn ssim_check_fail_with_diag_includes_diagnostic() {
+        let c = SsimCheck::fail_with_diag(
+            "walkback dist-50000".into(),
+            "load_err".into(),
+        );
+        assert!(!c.passed, "fail_with_diag must produce a FAIL check");
+        assert_eq!(c.score, 0.0, "fail_with_diag must zero the score");
+        assert!(
+            c.label.contains("load_err"),
+            "fail_with_diag must surface the diagnostic in the label: got {:?}",
+            c.label,
+        );
     }
 }
