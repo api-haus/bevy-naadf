@@ -489,6 +489,18 @@ pub struct AppArgs {
     /// ticks at 4 admissions/frame so all 512 segments admit before the
     /// screenshot). Saves `framebuffer_streaming.png`.
     pub streaming_framebuffer_streaming_phase: bool,
+    /// farlands-precision Phase 08
+    /// (`docs/orchestrate/farlands-precision/08-e2e-gate-walkback.md`) —
+    /// when `true`, the e2e driver runs the **farlands-walkback gate**:
+    /// boots a `GridPreset::ProceduralStreaming` world, then for each
+    /// distance in a hard-coded sweep (50_000 / 500_000 / 5_000_000 /
+    /// 50_000_000 voxels along +X) performs `CameraAbsolutePosition`
+    /// teleport → settle → screenshot at spawn-initial, far, and
+    /// spawn-after-walkback poses. Saves 12 PNGs total under
+    /// `target/e2e-screenshots/farlands-walkback/dist-<N>/`. Capture-only
+    /// — NO SSIM, NO threshold, NO pass/fail metric. The user visually
+    /// inspects the PNGs.
+    pub farlands_walkback_mode: bool,
     /// streaming-world Phase 2.4 — runs the `--noise-static-world` e2e gate.
     /// When `true`, the e2e harness boots a `GridPreset::ProceduralStatic`
     /// world (the full 512-segment fixed-world container, generated once at
@@ -553,6 +565,7 @@ impl Default for AppArgs {
             streaming_framebuffer_static_phase: false,
             streaming_framebuffer_streaming_phase: false,
             noise_static_mode: false,
+            farlands_walkback_mode: false,
             vram_budget_mib: 1024,
             max_segments_per_frame: 4,
             sea_level: (WORLD_SIZE_IN_VOXELS.y as f32) * 0.5,

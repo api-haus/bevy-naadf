@@ -363,6 +363,9 @@ fn apply_gate_defaults(args: &mut AppArgs, gate: Gate) {
         Gate::VoxGpuOracleGpu => {
             crate::e2e::vox_gpu_oracle::apply_vox_gpu_oracle_gpu_defaults(args);
         }
+        Gate::FarlandsWalkback => {
+            crate::e2e::farlands_walkback::apply_farlands_walkback_defaults(args);
+        }
     }
 }
 
@@ -483,6 +486,16 @@ pub enum Gate {
     VoxGpuOracleCpu,
     /// GPU producer render phase of the vox-gpu-oracle compare.
     VoxGpuOracleGpu,
+    /// farlands-precision Phase 08
+    /// (`docs/orchestrate/farlands-precision/08-e2e-gate-walkback.md`) —
+    /// capture-only farlands walkback gate. Boots the procedural-streaming
+    /// world, then for each distance in a sweep (50k / 500k / 5M / 50M
+    /// voxels along +X) captures three framebuffers — spawn-initial,
+    /// far-position, spawn-after-walkback — saving each to
+    /// `target/e2e-screenshots/farlands-walkback/dist-<N>/`. NO SSIM, NO
+    /// threshold, NO pass/fail metric. The user visually inspects the
+    /// PNGs.
+    FarlandsWalkback,
 }
 
 impl Gate {
@@ -518,6 +531,7 @@ impl Gate {
             Gate::VoxGpuOracle => "vox-gpu-oracle",
             Gate::VoxGpuOracleCpu => "vox-gpu-oracle-cpu",
             Gate::VoxGpuOracleGpu => "vox-gpu-oracle-gpu",
+            Gate::FarlandsWalkback => "farlands-walkback",
         }
     }
 }

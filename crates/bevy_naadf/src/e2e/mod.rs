@@ -23,6 +23,7 @@
 
 pub mod checks;
 pub mod driver;
+pub mod farlands_walkback;
 pub mod framebuffer;
 pub mod gates;
 pub mod noise_static_world;
@@ -233,6 +234,7 @@ pub fn add_e2e_systems(app: &mut App) {
         .init_resource::<small_edit_visual::SmallEditVisualState>()
         .init_resource::<small_edit_repro::SmallEditReproState>()
         .init_resource::<vox_gpu_oracle::VoxGpuOracleState>()
+        .init_resource::<farlands_walkback::FarlandsState>()
         .add_systems(Startup, setup_e2e_camera)
         // The driver owns the deterministic camera motion — it writes the
         // camera `Transform` + `PositionSplit` during the `MOTION` / `SETTLE`
@@ -341,6 +343,38 @@ pub fn add_e2e_systems(app: &mut App) {
             streaming_taa_shift_noise::record_shift_transient_frames
                 .after(streaming_window::pin_streaming_window_camera)
                 .before(crate::camera::sync_position_split),
+        )
+        // farlands-precision Phase 08 — farlands-walkback gate. Capture-only
+        // gate that performs a per-distance teleport / settle / capture
+        // sweep along +X. The pin + driver systems are registered in a
+        // separate `add_systems` call because the prior tuples are at
+        // Bevy 0.19's tuple-overload limit (11 items).
+        //
+        // Ordering:
+        // - `pin_farlands_camera` writes only `Transform.rotation` (the
+        //   look direction). It runs `.after(crate::streaming::track_and_pin_camera)`
+        //   so the latter has already settled `Transform.translation` to
+        //   the current `CameraAbsolutePosition`'s window-local frame for
+        //   this tick. Both systems are `.before(sync_position_split)` so
+        //   `PositionSplit` is derived from the final pose.
+        // - `farlands_walkback_driver` mutates `CameraAbsolutePosition`
+        //   directly to teleport the camera. It runs after the pin so
+        //   the rotation is already correct when the driver reads / writes
+        //   state, and before sync_position_split so the abs_pos write is
+        //   visible to next-tick PreUpdate's residency_driver.
+        //
+        // Inactive on non-farlands-walkback gates (early-returns on the
+        // mode flag).
+        .add_systems(
+            Update,
+            (
+                farlands_walkback::pin_farlands_camera
+                    .after(crate::streaming::track_and_pin_camera)
+                    .before(crate::camera::sync_position_split),
+                farlands_walkback::farlands_walkback_driver
+                    .after(farlands_walkback::pin_farlands_camera)
+                    .before(crate::camera::sync_position_split),
+            ),
         );
 
     // The render-world half of the pipeline scan: the scan system runs every
