@@ -430,3 +430,34 @@ pub fn extract_gi_config(
         extracted.settings = args.gi;
     }
 }
+
+/// Render-world mirror of "is the procedural-streaming preset active". Drives
+/// `FLAG_PALETTE_HASH` in `prepare_frame_gpu`. Gate-instrumentation
+/// (`docs/orchestrate/farlands-precision/16-palette-recalibration.md`): the
+/// streaming preset ships a single-entry warm-grey palette
+/// (`voxel/grid.rs::build_streaming_palette`), so every solid voxel renders the
+/// same albedo and SSIM over-rewards low-variance frames. When this flag is
+/// set, the first-hit + GI shaders override `voxel_type.color_base` with a
+/// deterministic palette colour indexed by `pcg_hash(voxel_pos)`. Off in vox /
+/// procedural-static / default presets (those have meaningful per-type
+/// palettes and the SSIM gate doesn't run against them).
+#[derive(Resource, Default, Clone, Copy)]
+pub struct ExtractedPaletteHashConfig {
+    /// `true` when `AppArgs.grid_preset` is `GridPreset::ProceduralStreaming`.
+    pub enabled: bool,
+}
+
+/// `ExtractSchedule` system: mirror "is the procedural-streaming preset
+/// active" into the render-world [`ExtractedPaletteHashConfig`]. Same shape as
+/// [`extract_taa_config`] — a flat `Copy` mirror re-copied each frame.
+pub fn extract_palette_hash_config(
+    mut extracted: ResMut<ExtractedPaletteHashConfig>,
+    args: Extract<Option<Res<crate::AppArgs>>>,
+) {
+    if let Some(args) = &*args {
+        extracted.enabled = matches!(
+            args.grid_preset,
+            crate::GridPreset::ProceduralStreaming { .. },
+        );
+    }
+}

@@ -45,12 +45,13 @@ use bevy::render::renderer::{RenderDevice, RenderQueue};
 
 use crate::render::atmosphere::AtmosphereGpu;
 use crate::render::extract::{
-    ExtractedCameraData, ExtractedCameraHistory, ExtractedGiConfig, WorldGpuStaging,
+    ExtractedCameraData, ExtractedCameraHistory, ExtractedGiConfig, ExtractedPaletteHashConfig,
+    WorldGpuStaging,
 };
 use crate::render::gi::{GiBindGroups, GiGpu};
 use crate::render::gpu_types::{
     GpuCamera, GpuRenderParams, GpuVoxelType, GpuWorldMeta, FLAG_CHECK_SUN,
-    FLAG_IS_ATMOSPHERE_INTERACTION, FLAG_IS_TAA,
+    FLAG_IS_ATMOSPHERE_INTERACTION, FLAG_IS_TAA, FLAG_PALETTE_HASH,
 };
 use crate::render::pipelines::NaadfPipelines;
 use crate::render::taa::TaaGpu;
@@ -637,6 +638,7 @@ pub fn prepare_frame_gpu(
     extracted_history: Res<ExtractedCameraHistory>,
     extracted_taa: Res<crate::render::extract::ExtractedTaaConfig>,
     extracted_gi: Res<ExtractedGiConfig>,
+    extracted_palette: Res<ExtractedPaletteHashConfig>,
     existing: Option<ResMut<FrameGpu>>,
     existing_gi_bind_groups: Option<Res<GiBindGroups>>,
     taa_gpu: Option<Res<TaaGpu>>,
@@ -730,10 +732,22 @@ pub fn prepare_frame_gpu(
         //   `ExtractedTaaConfig`); it gates the TAA jitter path + (Batch 6) the
         //   `naadf_taa_reproject_node` / `naadf_calc_new_taa_sample_node`
         //   dispatch.
-        flags: if extracted_taa.enabled {
-            FLAG_CHECK_SUN | FLAG_IS_TAA | FLAG_IS_ATMOSPHERE_INTERACTION
-        } else {
-            FLAG_CHECK_SUN | FLAG_IS_ATMOSPHERE_INTERACTION
+        // - `FLAG_PALETTE_HASH` is set when the `procedural-streaming` preset
+        //   is active (`ExtractedPaletteHashConfig.enabled`) — remaps
+        //   surface albedo to a 32-entry hash-indexed palette in the
+        //   first-hit + GI shaders so the SSIM gate can see per-voxel drift
+        //   that a single-entry warm-grey palette hides. Gate-instrumentation,
+        //   NOT a fix (`docs/orchestrate/farlands-precision/16-palette-recalibration.md`).
+        flags: {
+            let mut f = if extracted_taa.enabled {
+                FLAG_CHECK_SUN | FLAG_IS_TAA | FLAG_IS_ATMOSPHERE_INTERACTION
+            } else {
+                FLAG_CHECK_SUN | FLAG_IS_ATMOSPHERE_INTERACTION
+            };
+            if extracted_palette.enabled {
+                f |= FLAG_PALETTE_HASH;
+            }
+            f
         },
         // Was `_pad0a` (formerly `exposure` — dead since `18-taa-fidelity.md`
         // fix #2). Now `max_ray_steps_primary` — the quality-panel runtime

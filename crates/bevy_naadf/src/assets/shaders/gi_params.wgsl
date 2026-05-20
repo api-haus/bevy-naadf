@@ -153,3 +153,10 @@ const GI_FLAG_IS_DENOISE: u32 = 2u;
 const GI_FLAG_IS_SAMPLE_LEVELING: u32 = 4u;
 const GI_FLAG_IS_VARYING_RADIUS: u32 = 8u;
 const GI_FLAG_IS_ATMOSPHERE_INTERACTION: u32 = 16u;
+// Parallel of `FLAG_PALETTE_HASH` on the GI side. See
+// `render_pipeline_common.wgsl::FLAG_PALETTE_HASH` for rationale +
+// `docs/orchestrate/farlands-precision/16-palette-recalibration.md`. Set by
+// the host together with `FLAG_PALETTE_HASH` so the GI bounce that composites
+// into `final_color` carries the same per-voxel palette colouring as the
+// primary G-buffer.
+const GI_FLAG_PALETTE_HASH: u32 = 32u;

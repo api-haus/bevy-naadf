@@ -49,10 +49,10 @@
 
 #import "shaders/render_pipeline_common.wgsl"::{
     GpuCamera, GpuRenderParams, VoxelType, decompress_voxel_type, get_ray_dir,
-    compress_first_hit_data, get_reflectance_fresnel,
+    compress_first_hit_data, get_reflectance_fresnel, palette_color_for_voxel,
     HIT_NOTHING, HIT_UNDEFINED, ENTITY_FREE,
     SURFACE_EMISSIVE, SURFACE_SPECULAR_ROUGH, SURFACE_SPECULAR_MIRROR,
-    FLAG_SHOW_RAY_STEP, FLAG_IS_ATMOSPHERE_INTERACTION,
+    FLAG_SHOW_RAY_STEP, FLAG_IS_ATMOSPHERE_INTERACTION, FLAG_PALETTE_HASH,
 }
 #import "shaders/ray_tracing.wgsl"::{
     RayResult, ray_aabb, shoot_ray,
@@ -228,11 +228,31 @@ fn calc_first_hit(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 decompress_voxel_type(voxel_types[ray_result.hit_type]);
             let ior = voxel_type.color_base;
 
+            // Gate-instrumentation (FLAG_PALETTE_HASH, set by the host when
+            // the `procedural-streaming` preset is active): override the
+            // surface albedo with a deterministic palette colour keyed on the
+            // hit voxel's world coord. The streaming preset's palette has a
+            // single warm-grey entry (`voxel/grid.rs::build_streaming_palette`)
+            // so every voxel renders the same albedo — SSIM's structural-
+            // similarity score over-rewards that low-variance scene. Per-voxel
+            // hash colouring gives the SSIM gate real per-pixel signal to
+            // discriminate on. `voxel_pos` is the hit cell's ABSOLUTE world
+            // integer coord (`ray_tracing.wgsl::shoot_ray` already adds
+            // `ray_origin_int` ⇒ `cur_cell` is camera-relative-free), so two
+            // captures of the same scene at the same pose produce identical
+            // colours per surface. See
+            // `docs/orchestrate/farlands-precision/16-palette-recalibration.md`.
+            let palette_albedo = palette_color_for_voxel(ray_result.voxel_pos);
+            let use_palette = (params.flags & FLAG_PALETTE_HASH) != 0u;
+            let effective_albedo = select(
+                voxel_type.color_base, palette_albedo, use_palette,
+            );
+
             // Non-mirror surface — terminate the primary-ray bounces (`:93-108`).
             if (voxel_type.material_base != SURFACE_SPECULAR_MIRROR) {
                 // Apply albedo unless the surface is rough specular.
                 if (voxel_type.material_base != SURFACE_SPECULAR_ROUGH) {
-                    acc.absorption = acc.absorption * voxel_type.color_base;
+                    acc.absorption = acc.absorption * effective_albedo;
                 }
                 // Emissive surfaces add `colorLayer.r` * absorption.
                 if (voxel_type.material_base == SURFACE_EMISSIVE) {

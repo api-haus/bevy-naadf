@@ -136,6 +136,17 @@ pub const FLAG_IS_ATMOSPHERE_INTERACTION: u32 = 1 << 3;
 /// directly. Batch 6 wires `CalcNewTaaSample`, reverts the blit source to
 /// `taa_sample_accum`, and clears this bit.
 pub const FLAG_BLIT_FINAL_COLOR: u32 = 1 << 4;
+/// `flags` bit: override the per-voxel albedo with a deterministic hash-based
+/// palette colour keyed on the hit voxel's world coordinate. Set in
+/// `prepare_frame_gpu` when the `procedural-streaming` preset is active
+/// (`ExtractedPaletteHashConfig.enabled`). The streaming preset ships a
+/// single-entry palette (`build_streaming_palette` in `voxel/grid.rs`) so the
+/// scene renders mostly-uniform warm-grey — this flag remaps surface albedo to
+/// one of 32 palette entries indexed by `pcg_hash(voxel_pos)`, exposing
+/// per-voxel variance that would otherwise hide drift from frame-to-frame
+/// comparisons (SSIM, framebuffer diffs). Gate-instrumentation, NOT a fix:
+/// see `docs/orchestrate/farlands-precision/16-palette-recalibration.md`.
+pub const FLAG_PALETTE_HASH: u32 = 1 << 5;
 
 /// World-meta uniform — the world geometry the traversal shader needs that is
 /// not per-frame: the chunk-grid extent and the voxel-space bounding box.
@@ -586,6 +597,14 @@ pub const GI_FLAG_IS_VARYING_RADIUS: u32 = 1 << 3;
 /// `flags` bit: apply the in-volume atmosphere interaction
 /// (C# `isAtmosphereInteraction`).
 pub const GI_FLAG_IS_ATMOSPHERE_INTERACTION: u32 = 1 << 4;
+/// `flags` bit: override surface albedo with a hash-based palette colour keyed
+/// on the hit voxel's world coord, in the GI passes. Parallels
+/// [`FLAG_PALETTE_HASH`] on the first-hit side — set together by the host when
+/// the `procedural-streaming` preset is active so the GI bounce that
+/// composites into `final_color` carries the same per-voxel chromatic variance
+/// as the primary G-buffer. Gate-instrumentation
+/// (`docs/orchestrate/farlands-precision/16-palette-recalibration.md`).
+pub const GI_FLAG_PALETTE_HASH: u32 = 1 << 5;
 
 // === Phase C — `GpuConstructionParams` (`15-design-c.md` §1.8, §5.1) ========
 

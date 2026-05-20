@@ -35,11 +35,11 @@
 // naga-oil import module — pulls `@group(0)` world bindings in via
 // `ray_tracing.wgsl`.
 
-#import "shaders/gi_params.wgsl"::GpuGiParams
+#import "shaders/gi_params.wgsl"::{GpuGiParams, GI_FLAG_PALETTE_HASH}
 #import "shaders/render_pipeline_common.wgsl"::{
     VoxelType, SampleValid, FirstHitResult,
     decompress_voxel_type, get_ray_dir, get_hit_data_from_planes,
-    get_reflectance_fresnel,
+    get_reflectance_fresnel, palette_color_for_voxel,
     HIT_NOTHING, HIT_UNDEFINED, ENTITY_FREE,
     SURFACE_EMISSIVE, SURFACE_SPECULAR_ROUGH, SURFACE_SPECULAR_MIRROR,
 }
@@ -332,9 +332,21 @@ fn calc_global_ilum(
         let voxel_type: VoxelType = decompress_voxel_type(voxel_types[ray_result.hit_type]);
         material_state = voxel_type.material_base;
 
+        // Gate-instrumentation (GI_FLAG_PALETTE_HASH): override the surface
+        // albedo with a deterministic palette colour keyed on the hit voxel's
+        // world coord. Parallel of the first-hit path's `FLAG_PALETTE_HASH`
+        // (`naadf_first_hit.wgsl`). Streaming preset only — non-streaming
+        // presets see this bit clear. See
+        // `docs/orchestrate/farlands-precision/16-palette-recalibration.md`.
+        let palette_albedo = palette_color_for_voxel(ray_result.voxel_pos);
+        let use_palette = (gi_params.flags & GI_FLAG_PALETTE_HASH) != 0u;
+        let effective_albedo = select(
+            voxel_type.color_base, palette_albedo, use_palette,
+        );
+
         // Apply albedo (diffuse / emissive only — `materialState <= 1`).
         if (material_state <= SURFACE_EMISSIVE) {
-            cur_absorption = cur_absorption * voxel_type.color_base;
+            cur_absorption = cur_absorption * effective_albedo;
         }
 
         // --- sun sample (renderGlobalIllum.fx:156-187) ----------------------

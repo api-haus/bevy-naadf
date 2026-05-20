@@ -40,9 +40,10 @@ use bevy::render::{
 
 use atmosphere::prepare_atmosphere;
 use extract::{
-    extract_camera, extract_camera_history, extract_gi_config, extract_taa_config,
-    stage_model_data_buildonce, stage_world_gpu_buildonce, ExtractedCameraData,
-    ExtractedCameraHistory, ExtractedGiConfig, ExtractedTaaConfig, WorldDataMeta,
+    extract_camera, extract_camera_history, extract_gi_config, extract_palette_hash_config,
+    extract_taa_config, stage_model_data_buildonce, stage_world_gpu_buildonce,
+    ExtractedCameraData, ExtractedCameraHistory, ExtractedGiConfig, ExtractedPaletteHashConfig,
+    ExtractedTaaConfig, WorldDataMeta,
 };
 use gi::prepare_gi;
 // Phase B Batch 6 (`09-design-b.md` §11 Batch 6 steps 17-18): the `base/` TAA
@@ -140,6 +141,7 @@ impl Plugin for NaadfRenderPlugin {
             .init_resource::<ExtractedCameraHistory>()
             .init_resource::<ExtractedTaaConfig>()
             .init_resource::<ExtractedGiConfig>()
+            .init_resource::<ExtractedPaletteHashConfig>()
             // Pipelines + bind-group layouts — `FromWorld`, built once in
             // `RenderStartup` (after the render device exists).
             .init_gpu_resource::<NaadfPipelines>()
@@ -156,6 +158,7 @@ impl Plugin for NaadfRenderPlugin {
                     extract_camera_history,
                     extract_taa_config,
                     extract_gi_config,
+                    extract_palette_hash_config,
                 ),
             )
             // Prepare: create + upload GPU resources, build bind groups,

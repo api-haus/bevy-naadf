@@ -38,7 +38,8 @@ use crate::render::extract::{
 };
 use crate::render::gpu_types::{
     GpuGiParams, GpuSampleValid, GI_FLAG_IS_ATMOSPHERE_INTERACTION, GI_FLAG_IS_DENOISE,
-    GI_FLAG_IS_SAMPLE_LEVELING, GI_FLAG_IS_VARYING_RADIUS, GI_FLAG_SKIP_SAMPLES,
+    GI_FLAG_IS_SAMPLE_LEVELING, GI_FLAG_IS_VARYING_RADIUS, GI_FLAG_PALETTE_HASH,
+    GI_FLAG_SKIP_SAMPLES,
 };
 
 /// `globalIlumSampleCounts` element count — `128 + 3` (`WorldRenderBase.cs:165`):
@@ -226,6 +227,7 @@ pub fn prepare_gi(
     extracted_camera: Res<ExtractedCameraData>,
     extracted_history: Res<ExtractedCameraHistory>,
     extracted_gi: Res<ExtractedGiConfig>,
+    extracted_palette: Res<crate::render::extract::ExtractedPaletteHashConfig>,
     existing: Option<Res<GiGpu>>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
@@ -318,6 +320,15 @@ pub fn prepare_gi(
     }
     if gi.is_atmosphere_interaction {
         flags |= GI_FLAG_IS_ATMOSPHERE_INTERACTION;
+    }
+    // Gate-instrumentation: parallel of `FLAG_PALETTE_HASH` on the first-hit
+    // side (`prepare.rs::prepare_frame_gpu`). Both flags are set together when
+    // the `procedural-streaming` preset is active so the GI bounce that
+    // composites into `final_color` carries the same per-voxel palette
+    // colouring as the primary G-buffer
+    // (`docs/orchestrate/farlands-precision/16-palette-recalibration.md`).
+    if extracted_palette.enabled {
+        flags |= GI_FLAG_PALETTE_HASH;
     }
 
     let gi_params_data = GpuGiParams {
