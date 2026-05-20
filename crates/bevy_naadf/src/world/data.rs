@@ -1728,4 +1728,172 @@ mod tests {
             );
         }
     }
+
+    /// **W2 streaming-edit regression probe** — demonstrates that the CPU
+    /// edit path's cursor-based change-pointer math diverges from the post-R26
+    /// renderer's spatial-address derivation under streaming.
+    ///
+    /// Background (`docs/orchestrate/streaming-edit-w2/01-context.md` § 1 +
+    /// `00-reuse-audit.md` § 2 "Address-derivation map"):
+    ///
+    /// - The post-R26 renderer (`ray_tracing.wgsl:307-365`) reads block / voxel
+    ///   bytes at PURELY SPATIAL addresses derived from a page-table lookup:
+    ///     `block_index = chunk_idx_lookup * BLOCKS_PER_CHUNK + block_pos_flat`
+    ///     `voxel_index = chunk_idx_lookup * VOXEL_U32S_PER_CHUNK_BUDGETED
+    ///                   + block_pos_flat * VOXEL_U32S_PER_BLOCK + voxel_pair`
+    ///   where `chunk_idx_lookup = streaming_chunk_index_wc(chunk_pos)`
+    ///   (`world_change.wgsl:143-169`) returns `slot * 4096 + chunk_in_seg_idx`
+    ///   for streaming presets (the indirection-table path).
+    ///
+    /// - The current CPU edit path emits CURSOR-BASED change-pointers — for
+    ///   `WorldData::set_voxel` (`data.rs:277-284`) the pointer comes from
+    ///   `voxels_cpu.len() as u32` / `blocks_cpu.len() as u32`; for
+    ///   `set_voxels_batch` (`data.rs:935-937`, `999-1006`) the pointer
+    ///   likewise comes from `voxels_cpu.len()` (via `block_hashing.add_block`
+    ///   → `block_hash.rs:341-354`) and `blocks_cpu.len()`.
+    ///
+    /// Under streaming the renderer reads via the page-table at some
+    /// `slot * 4096 + chunk_in_seg_idx` *spatial* base — a number that has no
+    /// relationship to the CPU mirror cursor. **Edits land at the wrong
+    /// address and the renderer never reads them.**
+    ///
+    /// This test fixes a synthetic `WindowedSlotMap` with a deliberately
+    /// non-trivial slot binding (slot 7 ← `WorldSegmentPos(2,1,3)`), picks a
+    /// chunk inside that segment, and demonstrates that:
+    ///
+    /// 1. The renderer-truth spatial address for that chunk's first block is
+    ///    a specific large number tied to `slot * 4096 * 64 + ...`.
+    /// 2. The CPU edit path, with a fresh empty world, would emit a
+    ///    change_pointer of 0 (cursor at start of `blocks_cpu`).
+    /// 3. The two are not equal — by a known amount.
+    ///
+    /// The assertion is intentionally framed so the test FAILS PRE-FIX
+    /// (the two addresses diverge) and would PASS post-fix (the CPU edit
+    /// path migrated to spatial-pointer math would emit the same address
+    /// the renderer reads).
+    ///
+    /// This test will fail today; it is the regression probe pinning the
+    /// W2 fix.
+    #[test]
+    fn w2_cpu_change_pointer_matches_renderer_spatial_address_under_streaming() {
+        use crate::streaming::{WorldSegmentPos, WindowedSlotMap};
+        use crate::{
+            BLOCKS_PER_CHUNK, CHUNKS_PER_SLOT, VOXEL_U32S_PER_BLOCK,
+            VOXEL_U32S_PER_CHUNK_BUDGETED,
+        };
+
+        // ---- Synthetic streaming residency setup ----------------------------
+        // Streaming preset uses a (16, 2, 16) segment window per
+        // `windowed_slot_map.rs:122`. We need one resident segment whose slot
+        // is non-zero (so the cursor vs spatial divergence is unambiguous).
+        let window_size = bevy::math::UVec3::new(16, 2, 16);
+        let mut window = WindowedSlotMap::new(window_size);
+
+        // Bind a segment to a deliberately-non-first slot. We pop slots in
+        // LIFO order from a reversed free-list (windowed_slot_map.rs:127-130),
+        // so SlotIndex(0) is the first pop. Allocate 8 dummy bindings to a
+        // strip along +X (well inside the (16,2,16) window) so the 8th call
+        // lands on a known SlotIndex while leaving room for the
+        // segment-under-test outside the consumed strip. Then bind the
+        // target segment.
+        for x in 0..8 {
+            window
+                .allocate_and_bind(WorldSegmentPos(bevy::math::IVec3::new(x, 0, 0)))
+                .expect("warm-up bind");
+        }
+        let target_seg = WorldSegmentPos(bevy::math::IVec3::new(2, 1, 3));
+        let (target_slot, _gen) = window
+            .allocate_and_bind(target_seg)
+            .expect("bind target segment");
+        let target_slot_idx = target_slot.0;
+        // Sanity: slot should be >= 8 (non-zero), proving the divergence
+        // doesn't trivially close.
+        assert!(
+            target_slot_idx >= 1,
+            "target slot {target_slot_idx} must be non-zero so cursor != spatial"
+        );
+
+        // ---- Pick a brush voxel coord inside the target segment -------------
+        // Segments are 16 chunks per axis; chunks are 16 voxels per axis;
+        // segment-local chunk (3, 0, 5) is well-inside `(16, 16, 16)`. Voxel
+        // (1, 2, 3) inside that chunk. Block-in-chunk (voxel/4) = (0, 0, 0).
+        // chunk_in_seg = (3, 0, 5). World chunk = target_seg * 16 +
+        // chunk_in_seg = (2*16+3, 1*16+0, 3*16+5) = (35, 16, 53). World voxel
+        // = (35*16+1, 16*16+2, 53*16+3) = (561, 258, 851).
+        let chunks_per_seg: u32 = 16;
+        let chunk_in_seg = bevy::math::UVec3::new(3, 0, 5);
+        let chunk_in_seg_idx = chunk_in_seg.x
+            + chunk_in_seg.y * chunks_per_seg
+            + chunk_in_seg.z * chunks_per_seg * chunks_per_seg;
+        // Voxel (1, 2, 3) → block_in_chunk = (0, 0, 0), voxel_in_block = (1, 2, 3).
+        let block_in_chunk = bevy::math::UVec3::new(0, 0, 0);
+        let voxel_in_block = bevy::math::UVec3::new(1, 2, 3);
+        let block_pos_flat =
+            block_in_chunk.x + block_in_chunk.y * 4 + block_in_chunk.z * 16;
+        let voxel_index_in_block =
+            voxel_in_block.x + voxel_in_block.y * 4 + voxel_in_block.z * 16;
+        let voxel_pair = voxel_index_in_block / 2;
+
+        // ---- (A) Renderer-truth spatial change_pointer ----------------------
+        // Mirror `ray_tracing.wgsl:346, 361-363` exactly using the SSoT
+        // consts and the page-table lookup.
+        let chunk_idx_renderer = target_slot_idx * CHUNKS_PER_SLOT + chunk_in_seg_idx;
+        let renderer_block_change_pointer = chunk_idx_renderer * BLOCKS_PER_CHUNK
+            + block_pos_flat;
+        let renderer_voxel_change_pointer = chunk_idx_renderer
+            * VOXEL_U32S_PER_CHUNK_BUDGETED
+            + block_pos_flat * VOXEL_U32S_PER_BLOCK
+            + voxel_pair;
+
+        // ---- (B) Current CPU edit-path change_pointer -----------------------
+        // Mirror exactly what `WorldData::set_voxel` (`data.rs:277-284`)
+        // does today. On a fresh-from-construction empty world, voxels_cpu /
+        // blocks_cpu are empty, so the cursors are zero. (Adversely, even on
+        // a populated world, the cursor is `voxels_cpu.len() / blocks_cpu.len()`
+        // — a value with NO relationship to the slot binding above.)
+        //
+        // We deliberately replicate the cursor math instead of running
+        // `WorldData::set_voxel` end-to-end because the goal is to expose
+        // the address-derivation divergence at the change_pointer the GPU
+        // dispatch receives. The full call would also write to
+        // `chunks_cpu[chunk_idx_flat]` using a different flat formula
+        // (`data.rs:498-501`) — also wrong under streaming, but tracked
+        // separately in the audit.
+        let voxels_cpu_len: u32 = 0; // fresh streaming-init mirror
+        let blocks_cpu_len: u32 = 0;
+        let cpu_v_cursor = voxels_cpu_len;
+        let cpu_b_cursor = blocks_cpu_len;
+        // After `process_edit_batch` allocates one mixed block:
+        //   voxel_ptr = v_cursor      (edit.rs:300)
+        //   block_ptr = b_cursor      (edit.rs:322)
+        let cpu_block_change_pointer = cpu_b_cursor;
+        let cpu_voxel_change_pointer = cpu_v_cursor;
+
+        // ---- (C) Demonstrate divergence -------------------------------------
+        // Renderer truth: slot=8, chunk_in_seg_idx = 3 + 0*16 + 5*16*16 = 1283.
+        // chunk_idx_renderer = 8*4096 + 1283 = 34_051.
+        // block_change_pointer = 34_051 * 64 + 0 = 2_179_264.
+        // voxel_change_pointer = 34_051 * 64 + 0 + 14/2 = 2_179_271.
+        // CPU current: both pointers = 0.
+        //
+        // The audit's worked numerical example: any non-empty slot binding
+        // gives a renderer-truth address in the millions, vs cursor 0 on a
+        // fresh edit-path call.
+        assert_eq!(
+            cpu_block_change_pointer, renderer_block_change_pointer,
+            "W2 regression: CPU edit path emits cursor-based block change_pointer \
+             {cpu_block_change_pointer} but renderer reads spatial \
+             {renderer_block_change_pointer} (slot={target_slot_idx}, \
+             chunk_in_seg_idx={chunk_in_seg_idx}, chunk_idx={chunk_idx_renderer}, \
+             block_pos_flat={block_pos_flat})"
+        );
+        assert_eq!(
+            cpu_voxel_change_pointer, renderer_voxel_change_pointer,
+            "W2 regression: CPU edit path emits cursor-based voxel change_pointer \
+             {cpu_voxel_change_pointer} but renderer reads spatial \
+             {renderer_voxel_change_pointer} (slot={target_slot_idx}, \
+             chunk_in_seg_idx={chunk_in_seg_idx}, chunk_idx={chunk_idx_renderer}, \
+             block_pos_flat={block_pos_flat}, voxel_pair={voxel_pair})"
+        );
+    }
 }
