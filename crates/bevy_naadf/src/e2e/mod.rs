@@ -33,6 +33,7 @@ pub mod small_edit_repro;
 pub mod small_edit_visual;
 pub mod streaming_aadf_parity;
 pub mod streaming_cold_start;
+pub mod streaming_edit;
 pub mod streaming_framebuffer_diff;
 pub mod streaming_taa_shift_noise;
 pub mod vox_e2e;
@@ -344,6 +345,43 @@ pub fn add_e2e_systems(app: &mut App) {
                 .after(streaming_window::pin_streaming_window_camera)
                 .before(crate::camera::sync_position_split),
         )
+        // streaming-edit-w2 (`docs/orchestrate/streaming-edit-w2/03-design.md`
+        // § 6.2) — content-decode edit gate. Two Update systems:
+        // - `request_pre_brush_snapshot` fires the pre-brush GPU readback
+        //   when the driver enters OasisDrainBefore (post-warmup, pre-edit
+        //   steady state).
+        // - `apply_brush_and_request_post_snapshot` invokes the production
+        //   `sphere_brush` at OasisApplyEdit (mirroring how
+        //   `oasis_edit_visual::apply_erase_brush` is called from the
+        //   driver) and fires the post-brush GPU readback at
+        //   OasisDrainAfter.
+        // Both run `.after(streaming_window::pin_streaming_window_camera)`
+        // so the same camera-walk tick state is observed (mirrors
+        // `streaming_aadf_parity::request_snapshot_after_walk`'s
+        // ordering). Registered as a separate `add_systems` call because
+        // the main Update tuple is at Bevy 0.19's 11-item limit. Inactive
+        // on non-streaming-edit gates (early-returns on the mode flag).
+        .add_systems(
+            Update,
+            (
+                streaming_edit::request_pre_brush_snapshot
+                    .after(streaming_window::pin_streaming_window_camera),
+                streaming_edit::apply_brush_and_request_post_snapshot
+                    .after(streaming_window::pin_streaming_window_camera),
+                // streaming-edit-w2 round 3 — pre-warm teleport driver.
+                // Runs `.after(streaming_window::pin_streaming_window_camera)`
+                // so its writes to `CameraAbsolutePosition` land AFTER the
+                // pin's Transform write (and are then folded by
+                // `track_and_pin_camera` which runs `.after(pin_streaming_
+                // window_camera)`). Stages A-E within the system itself
+                // drive the +50_000-voxel pre-warm cycle that precedes
+                // the pre-brush capture (see docstring on the system).
+                // Inactive on non-streaming-edit gates.
+                streaming_edit::streaming_edit_pre_warm_driver
+                    .after(streaming_window::pin_streaming_window_camera),
+            )
+                .before(crate::camera::sync_position_split),
+        )
         // farlands-precision Phase 08 — farlands-walkback gate. Capture-only
         // gate that performs a per-distance teleport / settle / capture
         // sweep along +X. The pin + driver systems are registered in a
@@ -397,6 +435,18 @@ pub fn add_e2e_systems(app: &mut App) {
             .add_systems(
                 Render,
                 streaming_aadf_parity::render_world_chunks_readback
+                    .after(RenderSystems::Render),
+            )
+            // streaming-edit-w2 — blocks/voxels/chunks/indirection
+            // render-world readback. Runs in the Render schedule (after
+            // RenderSystems::Render so the frame's GPU work has been
+            // submitted) and gates internally on
+            // `PRE_SNAPSHOT_REQUESTED` / `POST_SNAPSHOT_REQUESTED`.
+            // Inactive on non-streaming-edit gates (early-returns when
+            // both latches are unset).
+            .add_systems(
+                Render,
+                streaming_edit::render_world_blocks_voxels_readback
                     .after(RenderSystems::Render),
             );
     }

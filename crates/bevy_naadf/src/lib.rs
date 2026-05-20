@@ -509,6 +509,20 @@ pub struct AppArgs {
     /// loose-SSIM `streaming-framebuffer-diff` gate misses. See
     /// `crate::e2e::streaming_cold_start`.
     pub streaming_cold_start_mode: bool,
+    /// streaming-edit-w2
+    /// (`docs/orchestrate/streaming-edit-w2/03-design.md` § 6) — runs
+    /// the `--gate streaming-edit` e2e gate. Layered on top of
+    /// `streaming_window_mode = true` (so the camera-pin system anchors
+    /// the camera to the streaming-preset spawn). After cold-start
+    /// drain the gate snapshots the pre-edit GPU `blocks` + `voxels`,
+    /// fires a place-sphere brush at the world centre voxel, snapshots
+    /// the post-edit GPU buffers, and the post-App assertion decodes
+    /// the R26 spatial address for the brush coord and asserts the
+    /// post-brush block state ≠ pre-brush block state. Catches the W2
+    /// regression class where the CPU edit path emits cursor-based
+    /// change-pointers that the post-R26 renderer doesn't read on
+    /// streaming presets. See `crate::e2e::streaming_edit`.
+    pub streaming_edit_mode: bool,
     /// taa-hash-world-identity Phase O
     /// (`docs/orchestrate/taa-hash-world-identity/02-design.md` § "Design — new
     /// e2e gate streaming-taa-shift-noise") — runs the
@@ -610,6 +624,7 @@ impl Default for AppArgs {
             streaming_window_mode: false,
             streaming_aadf_parity_mode: false,
             streaming_cold_start_mode: false,
+            streaming_edit_mode: false,
             streaming_taa_shift_noise_mode: false,
             streaming_framebuffer_static_phase: false,
             streaming_framebuffer_streaming_phase: false,

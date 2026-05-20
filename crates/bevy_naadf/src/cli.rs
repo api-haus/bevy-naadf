@@ -290,6 +290,9 @@ fn apply_gate_defaults(args: &mut AppArgs, gate: Gate) {
         Gate::StreamingColdStart => {
             crate::e2e::streaming_cold_start::apply_streaming_cold_start_defaults(args);
         }
+        Gate::StreamingEdit => {
+            crate::e2e::streaming_edit::apply_streaming_edit_defaults(args);
+        }
         Gate::StreamingTaaShiftNoise => {
             crate::e2e::streaming_taa_shift_noise::apply_streaming_taa_shift_noise_defaults(args);
         }
@@ -417,6 +420,19 @@ pub enum Gate {
     /// admission-race bug at the level of decoded chunk state, not
     /// framebuffer SSIM.
     StreamingColdStart,
+    /// streaming-edit-w2
+    /// (`docs/orchestrate/streaming-edit-w2/03-design.md` § 6) —
+    /// content-decode edit gate. Boots the streaming preset, warms up
+    /// past the cold-start drain, applies a place-sphere brush at the
+    /// camera-spawn world voxel via the production runtime path
+    /// (`sphere_brush`), reads back the post-edit `blocks` + `voxels`
+    /// GPU buffers, and asserts the bytes at the brush coord's R26
+    /// spatial address match the brush's intent. Catches the W2
+    /// regression class where the CPU edit path emits cursor-based
+    /// change-pointers that the post-R26 renderer doesn't read on
+    /// streaming. The assertion is content-decode (analytical), not
+    /// pixel-diff.
+    StreamingEdit,
     /// taa-hash-world-identity Phase O
     /// (`docs/orchestrate/taa-hash-world-identity/02-design.md` § "Design —
     /// new e2e gate streaming-taa-shift-noise") — captures the post-origin-
@@ -508,6 +524,7 @@ impl Gate {
             Gate::StreamingWindow => "streaming-window",
             Gate::StreamingAadfParity => "streaming-aadf-parity",
             Gate::StreamingColdStart => "streaming-cold-start",
+            Gate::StreamingEdit => "streaming-edit",
             Gate::StreamingTaaShiftNoise => "streaming-taa-shift-noise",
             Gate::StreamingFramebufferDiff => "streaming-framebuffer-diff",
             Gate::StreamingFramebufferStatic => "streaming-framebuffer-static",

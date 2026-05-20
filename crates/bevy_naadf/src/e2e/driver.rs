@@ -541,6 +541,15 @@ pub fn e2e_driver(
     let streaming_cold_start_mode = app_args
         .as_deref()
         .is_some_and(|a| a.streaming_cold_start_mode);
+    // streaming-edit-w2 (`docs/orchestrate/streaming-edit-w2/03-design.md`
+    // § 6.3) — content-decode edit gate. Routes into the OasisWarmup state
+    // machine like streaming_cold_start_mode, but its Apply phase skips the
+    // camera walk (the gate's pre/post framebuffer + content-decode snapshots
+    // must observe the SAME scene framing; a walk between captures moves the
+    // camera and makes the diagnostic PNGs incomparable).
+    let streaming_edit_mode = app_args
+        .as_deref()
+        .is_some_and(|a| a.streaming_edit_mode);
     // taa-hash-world-identity Phase O — layered on streaming_window_mode;
     // routed in here so the driver enters the OasisWarmup state machine and
     // (critically) so the streaming-window walk fires (which is what triggers
@@ -550,6 +559,7 @@ pub fn e2e_driver(
         .is_some_and(|a| a.streaming_taa_shift_noise_mode);
     if (oasis_mode || vox_gpu_construction_mode || streaming_window_mode
         || noise_static_mode || streaming_cold_start_mode
+        || streaming_edit_mode
         || streaming_taa_shift_noise_mode)
         && state.phase == E2ePhase::Warmup
         && state.phase_ticks == 0
@@ -950,7 +960,29 @@ pub fn e2e_driver(
             // override).
             let _ = &mut camera;
             state.phase_ticks += 1;
-            if state.phase_ticks >= super::oasis_edit_visual::OASIS_WARMUP_FRAMES {
+            // streaming-edit-w2 round 3 — additional gate: when
+            // `streaming_edit_mode = true`, also require the gate's
+            // pre-warm cycle (cold-start drain → walk drain → +50_000
+            // teleport → settle) to have completed. The pre-warm
+            // driver (`streaming_edit::streaming_edit_pre_warm_driver`)
+            // sets `streaming_edit::pre_warm_done()` once the camera
+            // is settled at the post-pre-warm pose. Without this gate
+            // the pre-brush capture would fire at the spawn pose,
+            // before the teleport, defeating the round-3 goal.
+            //
+            // The `phase_ticks >= OASIS_WARMUP_FRAMES` check stays
+            // because the pre-warm driver internally requires it as a
+            // Stage A precondition; this re-check here makes the
+            // transition condition self-evident from the driver's
+            // top-level state machine.
+            let warmup_ok =
+                state.phase_ticks >= super::oasis_edit_visual::OASIS_WARMUP_FRAMES;
+            let pre_warm_ok = if streaming_edit_mode {
+                super::streaming_edit::pre_warm_done()
+            } else {
+                true
+            };
+            if warmup_ok && pre_warm_ok {
                 screenshot.0 = None;
                 state.phase = E2ePhase::OasisShootBefore;
                 state.phase_ticks = 0;
@@ -1054,6 +1086,22 @@ pub fn e2e_driver(
                     // below for cold-start is the load-bearing one: do
                     // NOT call `promote_camera_to_walk`; the snapshot
                     // captures cold-start state at the spawn pose.
+                    let _ = &mut wd;
+                } else if streaming_edit_mode {
+                    // streaming-edit-w2 gate-mechanism redirect — must
+                    // check BEFORE `streaming_window_mode` because the
+                    // streaming-edit gate's `apply_streaming_edit_defaults`
+                    // keeps `streaming_window_mode = true` (so the
+                    // spawn-pose camera pin still fires). Do NOT call
+                    // `promote_camera_to_walk`: the gate's pre/post
+                    // framebuffer + GPU snapshots must observe the SAME
+                    // scene framing (camera at spawn pose throughout) so
+                    // the user-verification diagnostic PNGs are
+                    // comparable. The actual brush is fired by the
+                    // gate's own `apply_brush_and_request_post_snapshot`
+                    // Update system (streaming_edit.rs:366-423) which
+                    // observes OasisApplyEdit on this same tick; the
+                    // driver just transitions the phase here.
                     let _ = &mut wd;
                 } else if streaming_window_mode {
                     // streaming-world Phase 2 — instead of applying a brush
@@ -1226,6 +1274,27 @@ pub fn e2e_driver(
                             .map(|msg| {
                                 println!("e2e_render --streaming-taa-shift-noise: {msg}");
                             })
+                    } else if streaming_edit_mode {
+                        // streaming-edit-w2 gate-mechanism redirect — must
+                        // come BEFORE `streaming_window_mode` because the
+                        // streaming-edit gate's defaults keep
+                        // streaming_window_mode = true (so the spawn-pose
+                        // camera pin works). The gate's content-decode
+                        // assertion runs POST-App (in `bin/e2e_render.rs`'s
+                        // `Some(Gate::StreamingEdit)` arm). At OasisAssert
+                        // we no-op with Ok so the App exits Success and
+                        // hands control to the post-App assertion; the
+                        // diagnostic PNGs land for user verification
+                        // regardless of post-App PASS/FAIL.
+                        let _ = (&a, &b);
+                        Ok(())
+                            .map(|()| {
+                                println!(
+                                    "e2e_render --streaming-edit: in-App assertion deferred — \
+                                     pre/post framebuffer captures saved; \
+                                     content-decode assertion runs post-App."
+                                );
+                            })
                     } else if streaming_window_mode {
                         // streaming-world Phase 2 — compute the residency-
                         // origin shift in X (Pose A snapshot vs current).
@@ -1302,6 +1371,22 @@ pub fn e2e_driver(
                              {:.2}× the post-recovery baseline (N+5..N+8). \
                              The structural camera-history rebase is holding.",
                             super::streaming_taa_shift_noise::STREAMING_TAA_SHIFT_NOISE_RATIO_MAX,
+                        );
+                    } else if streaming_edit_mode {
+                        // streaming-edit-w2 — in-App assertion is a no-op
+                        // (real content-decode assertion runs post-App in
+                        // `bin/e2e_render.rs`'s `Some(Gate::StreamingEdit)`
+                        // arm). The App exits Success here so control hands
+                        // off to the post-App validator; the binary's exit
+                        // code is then determined by the post-App PASS/FAIL.
+                        println!(
+                            "e2e_render: streaming-edit in-App phase complete — \
+                             {} warmup + {} post-brush wait frames at SPAWN POSE \
+                             (no camera walk); pre/post framebuffer + GPU \
+                             snapshots captured; content-decode assertion \
+                             runs next.",
+                            super::oasis_edit_visual::OASIS_WARMUP_FRAMES,
+                            super::oasis_edit_visual::OASIS_POST_EDIT_WAIT_FRAMES,
                         );
                     } else if streaming_window_mode {
                         println!(

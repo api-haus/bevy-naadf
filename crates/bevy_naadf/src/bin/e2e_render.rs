@@ -186,6 +186,23 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some(Gate::StreamingEdit) => {
+            // streaming-edit-w2 — content-decode edit-pipeline gate. The
+            // post-App assertion decodes the brush coord's R26 spatial
+            // address from the captured indirection + chunks/blocks/voxels
+            // snapshots and asserts the post-brush GPU bytes match the
+            // brush's intent. Pre-fix this MUST FAIL with a content-decode
+            // error (cursor-based CPU change-pointers write to addresses
+            // the renderer doesn't read on streaming); post-fix this
+            // MUST PASS.
+            match bevy_naadf::e2e::streaming_edit::assert_streaming_edit() {
+                Ok(report) => eprintln!("streaming-edit gate PASS: {report}"),
+                Err(msg) => {
+                    eprintln!("streaming-edit gate FAILED: {msg}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
         _ => {}
     }
 
