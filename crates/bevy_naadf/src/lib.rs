@@ -315,6 +315,22 @@ pub const VOXEL_U32S_PER_SLOT_BUDGETED: u32 =
 pub const MIXED_BLOCKS_PER_CHUNK_BUDGETED: u32 =
     VOXEL_U32S_PER_CHUNK_BUDGETED / VOXEL_U32S_PER_BLOCK;
 
+/// CPU mirror of WGSL `flatten_index` (`common.wgsl:32-34`).
+///
+/// Returns `pos.z * stride_z + pos.y * stride_y + pos.x`. NAADF calls this
+/// formula with `(p, 4, 16)` for block-in-chunk / voxel-in-block indices
+/// (4³ container) and `(p, chunks_per_seg, chunks_per_seg * chunks_per_seg)`
+/// for chunk-in-segment (16³ container).
+///
+/// Use everywhere the formula is currently inlined (see
+/// `docs/orchestrate/streaming-edit-w2/00-reuse-audit.md` § 1 row 2 for the
+/// ≥5 inlined sites). `const fn` so it folds at every const-evaluable call
+/// site.
+#[inline]
+pub const fn flatten_index_u32(pos: [u32; 3], stride_y: u32, stride_z: u32) -> u32 {
+    pos[2] * stride_z + pos[1] * stride_y + pos[0]
+}
+
 /// The default TAA sample-ring depth — **32**, NAADF's / the paper's depth
 /// (`WorldRenderBase.cs:17`, paper §4.1 / Fig 6).
 ///

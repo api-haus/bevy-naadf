@@ -235,7 +235,9 @@ pub fn apply_small_edit_repro_edit(
         "e2e_render --small-edit-repro: calling cube_brush pos={:?} radius={} ty={} is_erase={}",
         pos, radius, ty.raw(), is_erase,
     );
-    crate::editor::tools::cube_brush(world_data, pos, radius, ty, is_erase);
+    // small_edit_repro runs on the non-streaming Oasis VOX preset; no
+    // residency resource is installed — pass None (non-streaming branch).
+    crate::editor::tools::cube_brush(world_data, pos, radius, ty, is_erase, None);
 
     // Post-edit verification: each predicted voxel must now be `ty`.
     let mut wrong = 0;

@@ -399,8 +399,14 @@ fn brush_world_chunk_pos(brush_world_voxel: Vec3) -> [u32; 3] {
 
 /// Apply the place-sphere brush at the streaming-preset world centre.
 /// Mirror of `oasis_edit_visual::apply_erase_brush` (production runtime
-/// path — `crate::editor::tools::sphere_brush`).
-fn apply_streaming_edit_brush(world_data: &mut crate::world::data::WorldData, sea_level: f32) {
+/// path — `crate::editor::tools::sphere_brush`). Takes the live
+/// `Residency` so the brush's R26 CPU edit path routes through the
+/// streaming page-table.
+fn apply_streaming_edit_brush(
+    world_data: &mut crate::world::data::WorldData,
+    sea_level: f32,
+    residency: Option<&crate::streaming::Residency>,
+) {
     let centre = streaming_edit_brush_world_voxel(sea_level);
     let radius = STREAMING_EDIT_BRUSH_RADIUS;
     let ty = crate::voxel::VoxelTypeId(STREAMING_EDIT_BRUSH_TYPE);
@@ -412,7 +418,7 @@ fn apply_streaming_edit_brush(world_data: &mut crate::world::data::WorldData, se
     );
     let v_before = world_data.voxels_cpu.len();
     let b_before = world_data.blocks_cpu.len();
-    crate::editor::tools::sphere_brush(world_data, centre, radius, ty, is_erase);
+    crate::editor::tools::sphere_brush(world_data, centre, radius, ty, is_erase, residency);
     let v_after = world_data.voxels_cpu.len();
     let b_after = world_data.blocks_cpu.len();
     let batches = world_data.pending_edits.batches.len();
@@ -491,6 +497,7 @@ pub fn apply_brush_and_request_post_snapshot(
     state: Option<Res<super::driver::E2eState>>,
     world_data: Option<ResMut<crate::world::data::WorldData>>,
     oasis: Option<Res<super::oasis_edit_visual::OasisEditVisualState>>,
+    residency: Option<Res<crate::streaming::Residency>>,
 ) {
     let Some(args) = args else { return; };
     if !args.streaming_edit_mode {
@@ -503,7 +510,7 @@ pub fn apply_brush_and_request_post_snapshot(
         && !BRUSH_APPLIED.load(Ordering::SeqCst)
     {
         if let Some(mut wd) = world_data {
-            apply_streaming_edit_brush(&mut wd, args.sea_level);
+            apply_streaming_edit_brush(&mut wd, args.sea_level, residency.as_deref());
             BRUSH_APPLIED.store(true, Ordering::SeqCst);
         } else {
             eprintln!(

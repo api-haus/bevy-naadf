@@ -25,6 +25,7 @@
 
 use bevy::math::{IVec3, Vec3};
 
+use crate::streaming::Residency;
 use crate::voxel::{VoxelTypeId, CELL_DIM};
 use crate::world::data::WorldData;
 
@@ -43,42 +44,83 @@ enum ChunkClass {
 const CHUNK_VOXELS: i32 = (CELL_DIM * CELL_DIM) as i32;
 
 /// Compute the brush's affected-voxel AABB (inclusive), clamped to the world
-/// bounds.
-fn brush_aabb(world_data: &WorldData, pos: Vec3, radius: f32) -> (IVec3, IVec3) {
-    let sx = (world_data.size_in_chunks.x as i32) * CHUNK_VOXELS;
-    let sy = (world_data.size_in_chunks.y as i32) * CHUNK_VOXELS;
-    let sz = (world_data.size_in_chunks.z as i32) * CHUNK_VOXELS;
+/// bounds. Same streaming-vs-non-streaming split as `brush_chunk_aabb`.
+fn brush_aabb(
+    world_data: &WorldData,
+    pos: Vec3,
+    radius: f32,
+    residency: Option<&Residency>,
+) -> (IVec3, IVec3) {
+    let streaming = residency.is_some_and(|r| r.window.capacity() > 1);
     let lo = IVec3::new(
-        ((pos.x - radius).floor() as i32).max(0),
-        ((pos.y - radius).floor() as i32).max(0),
-        ((pos.z - radius).floor() as i32).max(0),
+        (pos.x - radius).floor() as i32,
+        (pos.y - radius).floor() as i32,
+        (pos.z - radius).floor() as i32,
     );
     let hi = IVec3::new(
-        ((pos.x + radius).ceil() as i32).min(sx - 1),
-        ((pos.y + radius).ceil() as i32).min(sy - 1),
-        ((pos.z + radius).ceil() as i32).min(sz - 1),
+        (pos.x + radius).ceil() as i32,
+        (pos.y + radius).ceil() as i32,
+        (pos.z + radius).ceil() as i32,
     );
-    (lo, hi)
+    if streaming {
+        (lo, hi)
+    } else {
+        let sx = (world_data.size_in_chunks.x as i32) * CHUNK_VOXELS;
+        let sy = (world_data.size_in_chunks.y as i32) * CHUNK_VOXELS;
+        let sz = (world_data.size_in_chunks.z as i32) * CHUNK_VOXELS;
+        let lo = IVec3::new(lo.x.max(0), lo.y.max(0), lo.z.max(0));
+        let hi = IVec3::new(hi.x.min(sx - 1), hi.y.min(sy - 1), hi.z.min(sz - 1));
+        (lo, hi)
+    }
 }
 
 /// Compute the brush's affected-chunk AABB (inclusive), clamped to the world
 /// bounds in chunks. Matches C# `minChunkPos`/`maxChunkPos` computation at
 /// `EditingToolSphere.cs:53-56` / `EditingToolCube.cs:53-56`.
-fn brush_chunk_aabb(world_data: &WorldData, pos: Vec3, radius: f32) -> (IVec3, IVec3) {
-    let sx_c = world_data.size_in_chunks.x as i32;
-    let sy_c = world_data.size_in_chunks.y as i32;
-    let sz_c = world_data.size_in_chunks.z as i32;
+///
+/// Under streaming (`residency` is `Some` and the window has capacity > 1)
+/// the brush coord may sit far beyond `world_data.size_in_chunks` (the
+/// camera roams an effectively-infinite world via residency-window shifts).
+/// In that case the clamp to `[0, size_in_chunks-1]` would zero the AABB —
+/// the streaming page-table in `streaming_chunk_index` handles
+/// out-of-window chunks correctly downstream by returning `None`
+/// (page-fault → silent drop). So the streaming path skips the clamp;
+/// non-streaming presets continue with the legacy world-extent clamp.
+fn brush_chunk_aabb(
+    world_data: &WorldData,
+    pos: Vec3,
+    radius: f32,
+    residency: Option<&Residency>,
+) -> (IVec3, IVec3) {
+    let streaming = residency.is_some_and(|r| r.window.capacity() > 1);
     let lo = IVec3::new(
-        (((pos.x - radius) / CHUNK_VOXELS as f32).floor() as i32).max(0),
-        (((pos.y - radius) / CHUNK_VOXELS as f32).floor() as i32).max(0),
-        (((pos.z - radius) / CHUNK_VOXELS as f32).floor() as i32).max(0),
+        ((pos.x - radius) / CHUNK_VOXELS as f32).floor() as i32,
+        ((pos.y - radius) / CHUNK_VOXELS as f32).floor() as i32,
+        ((pos.z - radius) / CHUNK_VOXELS as f32).floor() as i32,
     );
     let hi = IVec3::new(
-        (((pos.x + radius) / CHUNK_VOXELS as f32).floor() as i32).min(sx_c - 1),
-        (((pos.y + radius) / CHUNK_VOXELS as f32).floor() as i32).min(sy_c - 1),
-        (((pos.z + radius) / CHUNK_VOXELS as f32).floor() as i32).min(sz_c - 1),
+        ((pos.x + radius) / CHUNK_VOXELS as f32).floor() as i32,
+        ((pos.y + radius) / CHUNK_VOXELS as f32).floor() as i32,
+        ((pos.z + radius) / CHUNK_VOXELS as f32).floor() as i32,
     );
-    (lo, hi)
+    if streaming {
+        // Streaming: no clamp to world extent — the streaming world is
+        // effectively infinite from the brush's POV; page-faults on
+        // edits beyond the residency window are dropped downstream.
+        (lo, hi)
+    } else {
+        // Non-streaming: clamp to the fixed world's chunk extent.
+        let sx_c = world_data.size_in_chunks.x as i32;
+        let sy_c = world_data.size_in_chunks.y as i32;
+        let sz_c = world_data.size_in_chunks.z as i32;
+        let lo = IVec3::new(lo.x.max(0), lo.y.max(0), lo.z.max(0));
+        let hi = IVec3::new(
+            hi.x.min(sx_c - 1),
+            hi.y.min(sy_c - 1),
+            hi.z.min(sz_c - 1),
+        );
+        (lo, hi)
+    }
 }
 
 /// Sphere chunk classification. Verbatim port of `EditingToolSphere.cs:69-74`:
@@ -131,13 +173,19 @@ fn cube_chunk_classify(chunk_pos: IVec3, pos: Vec3, radius: f32) -> ChunkClass {
 /// no `chunksToEditInside[]` array). Paint walks per-voxel across the full
 /// brush AABB and applies `get_voxel_type` per voxel to gate non-empty
 /// replacement.
-pub fn paint_brush(world_data: &mut WorldData, pos: Vec3, radius: f32, ty: VoxelTypeId) {
+pub fn paint_brush(
+    world_data: &mut WorldData,
+    pos: Vec3,
+    radius: f32,
+    ty: VoxelTypeId,
+    residency: Option<&Residency>,
+) {
     if radius <= 0.0 {
         return;
     }
     let r2 = radius * radius;
     let mut edits: Vec<(IVec3, VoxelTypeId)> = Vec::new();
-    let (lo, hi) = brush_aabb(world_data, pos, radius);
+    let (lo, hi) = brush_aabb(world_data, pos, radius, residency);
     for z in lo.z..=hi.z {
         for y in lo.y..=hi.y {
             for x in lo.x..=hi.x {
@@ -157,7 +205,7 @@ pub fn paint_brush(world_data: &mut WorldData, pos: Vec3, radius: f32, ty: Voxel
         }
     }
     if !edits.is_empty() {
-        world_data.set_voxels_batch(&edits);
+        world_data.set_voxels_batch(&edits, residency);
     }
 }
 
@@ -171,13 +219,14 @@ pub fn cube_brush(
     radius: f32,
     ty: VoxelTypeId,
     is_erase: bool,
+    residency: Option<&Residency>,
 ) {
     if radius <= 0.0 {
         return;
     }
     let target = if is_erase { VoxelTypeId::EMPTY } else { ty };
     let target_opt: Option<VoxelTypeId> = if is_erase { None } else { Some(ty) };
-    let (min_chunk, max_chunk) = brush_chunk_aabb(world_data, pos, radius);
+    let (min_chunk, max_chunk) = brush_chunk_aabb(world_data, pos, radius, residency);
 
     let mut inside_chunks: Vec<([u32; 3], Option<VoxelTypeId>)> = Vec::new();
     let mut mixed_chunk_edits: Vec<(IVec3, VoxelTypeId)> = Vec::new();
@@ -216,10 +265,10 @@ pub fn cube_brush(
         }
     }
     if !inside_chunks.is_empty() {
-        world_data.set_chunks_uniform_batch(&inside_chunks);
+        world_data.set_chunks_uniform_batch(&inside_chunks, residency);
     }
     if !mixed_chunk_edits.is_empty() {
-        world_data.set_voxels_batch(&mixed_chunk_edits);
+        world_data.set_voxels_batch(&mixed_chunk_edits, residency);
     }
 }
 
@@ -234,6 +283,7 @@ pub fn sphere_brush(
     radius: f32,
     ty: VoxelTypeId,
     is_erase: bool,
+    residency: Option<&Residency>,
 ) {
     if radius <= 0.0 {
         return;
@@ -241,7 +291,7 @@ pub fn sphere_brush(
     let target = if is_erase { VoxelTypeId::EMPTY } else { ty };
     let target_opt: Option<VoxelTypeId> = if is_erase { None } else { Some(ty) };
     let r2 = radius * radius;
-    let (min_chunk, max_chunk) = brush_chunk_aabb(world_data, pos, radius);
+    let (min_chunk, max_chunk) = brush_chunk_aabb(world_data, pos, radius, residency);
 
     let mut inside_chunks: Vec<([u32; 3], Option<VoxelTypeId>)> = Vec::new();
     let mut mixed_chunk_edits: Vec<(IVec3, VoxelTypeId)> = Vec::new();
@@ -279,10 +329,10 @@ pub fn sphere_brush(
         }
     }
     if !inside_chunks.is_empty() {
-        world_data.set_chunks_uniform_batch(&inside_chunks);
+        world_data.set_chunks_uniform_batch(&inside_chunks, residency);
     }
     if !mixed_chunk_edits.is_empty() {
-        world_data.set_voxels_batch(&mixed_chunk_edits);
+        world_data.set_voxels_batch(&mixed_chunk_edits, residency);
     }
 }
 
@@ -318,7 +368,7 @@ mod tests {
         let pos = Vec3::new(32.0, 16.0, 32.0);
         let radius = 4.0;
         let ty = VoxelTypeId(7);
-        sphere_brush(&mut wd, pos, radius, ty, false);
+        sphere_brush(&mut wd, pos, radius, ty, false, None);
 
         // Sample inside the sphere — voxel at (32,16,32) centre + 0.5: d≈0.5,
         // length_squared ~0.75 < 16 → should be type 7.
@@ -341,10 +391,13 @@ mod tests {
         let mut wd = make_empty_world(UVec3::new(2, 2, 2));
         // Pre-populate two voxels at (4,5,5) and (6,5,5) so the click at
         // (5,5,5) lands inside a populated chunk (the user's OXO scenario).
-        wd.set_voxels_batch(&[
-            (IVec3::new(4, 5, 5), VoxelTypeId(1)),
-            (IVec3::new(6, 5, 5), VoxelTypeId(1)),
-        ]);
+        wd.set_voxels_batch(
+            &[
+                (IVec3::new(4, 5, 5), VoxelTypeId(1)),
+                (IVec3::new(6, 5, 5), VoxelTypeId(1)),
+            ],
+            None,
+        );
         // Snapshot all voxels in a 5×3×3 region.
         let mut around: Vec<(IVec3, Option<VoxelTypeId>)> = Vec::new();
         for x in 3..=7 {
@@ -363,6 +416,7 @@ mod tests {
             1.0,
             VoxelTypeId(2),
             false,
+            None,
         );
         // Centre voxel got the target type.
         assert_eq!(
@@ -392,7 +446,7 @@ mod tests {
         let pos = Vec3::new(32.5, 16.5, 32.5);
         let radius = 3.0;
         let ty = VoxelTypeId(11);
-        cube_brush(&mut wd, pos, radius, ty, false);
+        cube_brush(&mut wd, pos, radius, ty, false, None);
         // Voxel at corner of the cube — (30,14,30): cheb = max(|30.5-32.5|,
         // |14.5-16.5|, |30.5-32.5|) = 2 < 3 → inside.
         assert_eq!(wd.get_voxel_type(IVec3::new(30, 14, 30)), Some(ty));
@@ -419,7 +473,7 @@ mod tests {
                 seed.push((IVec3::new(x, 2, z), VoxelTypeId(1)));
             }
         }
-        wd.set_voxels_batch(&seed);
+        wd.set_voxels_batch(&seed, None);
         // Sanity — ground is type 1.
         assert_eq!(wd.get_voxel_type(IVec3::new(6, 2, 6)), Some(VoxelTypeId(1)));
         // Sanity — air above is empty.
@@ -428,7 +482,7 @@ mod tests {
             Some(VoxelTypeId::EMPTY)
         );
         // Paint a radius-4 sphere centred 1 voxel above the ground.
-        paint_brush(&mut wd, Vec3::new(6.5, 3.5, 6.5), 4.0, VoxelTypeId(7));
+        paint_brush(&mut wd, Vec3::new(6.5, 3.5, 6.5), 4.0, VoxelTypeId(7), None);
         // Ground voxel inside the sphere now type 7.
         assert_eq!(wd.get_voxel_type(IVec3::new(6, 2, 6)), Some(VoxelTypeId(7)));
         // Air voxel inside the sphere stays empty (Paint does NOT fill empty).
@@ -451,11 +505,11 @@ mod tests {
                 }
             }
         }
-        wd.set_voxels_batch(&seed);
+        wd.set_voxels_batch(&seed, None);
         // Sanity — cube voxel is type 1.
         assert_eq!(wd.get_voxel_type(IVec3::new(10, 10, 10)), Some(VoxelTypeId(1)));
         // Erase with sphere centred on the cube.
-        sphere_brush(&mut wd, Vec3::new(10.5, 10.5, 10.5), 3.0, VoxelTypeId(0), true);
+        sphere_brush(&mut wd, Vec3::new(10.5, 10.5, 10.5), 3.0, VoxelTypeId(0), true, None);
         // Centre now empty.
         assert_eq!(
             wd.get_voxel_type(IVec3::new(10, 10, 10)),
@@ -477,7 +531,7 @@ mod tests {
         let pos = Vec3::new(40.0, 40.0, 40.0);
         let radius = 30.0;
         let ty = VoxelTypeId(9);
-        sphere_brush(&mut wd, pos, radius, ty, false);
+        sphere_brush(&mut wd, pos, radius, ty, false, None);
 
         // Chunk (2,2,2) flat index — should be UniformFull(9) state-encoded.
         let ci = 2 + 2 * 4 + 2 * 16;
@@ -516,7 +570,7 @@ mod tests {
         let pre = wd.chunks_cpu.clone();
         // Tiny sphere at corner — voxels around (4,4,4), radius 5. Only chunk
         // (0,0,0) and (slight reach) neighbour chunks get touched.
-        sphere_brush(&mut wd, Vec3::new(4.0, 4.0, 4.0), 5.0, VoxelTypeId(7), false);
+        sphere_brush(&mut wd, Vec3::new(4.0, 4.0, 4.0), 5.0, VoxelTypeId(7), false, None);
         // A far-away chunk (3,3,3) — definitely outside — must be untouched.
         let ci_far = 3 + 3 * 4 + 3 * 16;
         assert_eq!(
@@ -532,7 +586,7 @@ mod tests {
     #[test]
     fn runtime_path_does_not_emit_whole_world_uploads() {
         let mut wd = make_empty_world(UVec3::new(4, 2, 4));
-        wd.set_voxels_batch(&[(IVec3::new(5, 5, 5), VoxelTypeId(3))]);
+        wd.set_voxels_batch(&[(IVec3::new(5, 5, 5), VoxelTypeId(3))], None);
         let batch = wd
             .pending_edits
             .batches
@@ -552,7 +606,7 @@ mod tests {
     #[test]
     fn set_chunks_uniform_batch_basic() {
         let mut wd = make_empty_world(UVec3::new(2, 2, 2));
-        wd.set_chunks_uniform_batch(&[([0, 0, 0], Some(VoxelTypeId(5)))]);
+        wd.set_chunks_uniform_batch(&[([0, 0, 0], Some(VoxelTypeId(5)))], None);
         let batch = wd
             .pending_edits
             .batches

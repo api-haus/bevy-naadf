@@ -142,6 +142,7 @@ pub fn apply_edit_tool(
     time: Res<Time>,
     panel_state: Res<PanelState>,
     panel_rows: Query<&Interaction, With<crate::panel::PanelRow>>,
+    residency: Option<Res<crate::streaming::Residency>>,
 ) {
     // F2 toggles edit mode.
     if keys.just_pressed(KeyCode::F2) {
@@ -179,7 +180,8 @@ pub fn apply_edit_tool(
     let Some(ray) = ray::screen_to_ray(camera, cam_gxf, cursor_pos) else {
         return;
     };
-    state.last_hover_hit = world_data.ray_traversal(ray.origin, ray.dir);
+    state.last_hover_hit =
+        world_data.ray_traversal(ray.origin, ray.dir, residency.as_deref());
 
     // LMB handling.
     if !mouse.pressed(MouseButton::Left) {
@@ -263,10 +265,17 @@ pub fn apply_edit_tool(
         just_pressed,
     );
 
+    let residency_ref = residency.as_deref();
     match state.tool {
-        EditTool::Paint => tools::paint_brush(&mut world_data, pos, radius, ty),
-        EditTool::Cube => tools::cube_brush(&mut world_data, pos, radius, ty, is_erase),
-        EditTool::Sphere => tools::sphere_brush(&mut world_data, pos, radius, ty, is_erase),
+        EditTool::Paint => {
+            tools::paint_brush(&mut world_data, pos, radius, ty, residency_ref)
+        }
+        EditTool::Cube => {
+            tools::cube_brush(&mut world_data, pos, radius, ty, is_erase, residency_ref)
+        }
+        EditTool::Sphere => {
+            tools::sphere_brush(&mut world_data, pos, radius, ty, is_erase, residency_ref)
+        }
     }
 
     // Clear "first frame" AFTER the brush ran — guarantees a non-continuous

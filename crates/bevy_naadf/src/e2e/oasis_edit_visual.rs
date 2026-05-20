@@ -276,7 +276,10 @@ pub fn apply_erase_brush(world_data: &mut crate::world::data::WorldData) {
     );
     let v_before = world_data.voxels_cpu.len();
     let b_before = world_data.blocks_cpu.len();
-    crate::editor::tools::sphere_brush(world_data, centre, radius, ty, is_erase);
+    // `apply_erase_brush` runs on the non-streaming Oasis preset where
+    // the residency resource is absent — pass None (the brush takes the
+    // non-streaming branch).
+    crate::editor::tools::sphere_brush(world_data, centre, radius, ty, is_erase, None);
     let v_after = world_data.voxels_cpu.len();
     let b_after = world_data.blocks_cpu.len();
     let batches = world_data.pending_edits.batches.len();

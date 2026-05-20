@@ -313,28 +313,23 @@ pub fn validate_self_consistency(chunks: &[u32], indirection: &[u32]) -> (u64, u
     const CHUNKS_X: i32 = 256;
     const CHUNKS_Y: i32 = 32;
     const CHUNKS_Z: i32 = 256;
-    const CHUNKS_PER_SEG: i32 = 16;
-    const EMPTY_SLOT: u32 = u32::MAX;
 
     // Look up the slot-indexed chunks_buffer index for a window-local chunk
-    // position. Returns `None` for EMPTY_SLOT (treat-as-empty).
+    // position. Returns `None` for EMPTY_SLOT (treat-as-empty). Routes
+    // through the SSoT helper at
+    // `crate::streaming::chunk_index::streaming_chunk_index_from_indirection`
+    // — the local copy was lifted per
+    // `docs/orchestrate/streaming-edit-w2/03-design.md` § 8 item 15.
     let chunk_idx_via_indirection = |cx: i32, cy: i32, cz: i32| -> Option<usize> {
-        let seg_lx = (cx / CHUNKS_PER_SEG) as u32;
-        let seg_ly = (cy / CHUNKS_PER_SEG) as u32;
-        let seg_lz = (cz / CHUNKS_PER_SEG) as u32;
-        let in_seg_x = (cx % CHUNKS_PER_SEG) as u32;
-        let in_seg_y = (cy % CHUNKS_PER_SEG) as u32;
-        let in_seg_z = (cz % CHUNKS_PER_SEG) as u32;
-        let pack = seg_lx + seg_ly * 16 + seg_lz * (16 * 2);
-        if (pack as usize) >= indirection.len() {
+        if cx < 0 || cy < 0 || cz < 0 {
             return None;
         }
-        let slot = indirection[pack as usize];
-        if slot == EMPTY_SLOT {
-            return None;
-        }
-        let chunk_in_seg_idx = in_seg_x + in_seg_y * 16 + in_seg_z * 16 * 16;
-        Some((slot * 4096 + chunk_in_seg_idx) as usize)
+        crate::streaming::chunk_index::streaming_chunk_index_from_indirection(
+            [cx as u32, cy as u32, cz as u32],
+            indirection,
+            bevy::math::UVec3::new(CHUNKS_X as u32, CHUNKS_Y as u32, CHUNKS_Z as u32),
+        )
+        .map(|idx| idx as usize)
     };
 
     let mut violations = 0u64;

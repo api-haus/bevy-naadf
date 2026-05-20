@@ -1019,6 +1019,18 @@ pub fn populate_cpu_mirror_from_gpu_producer(
         // (see `install_default_small_world` / `install_default_embedded_in_fixed_world`
         // / `install_vox_sized_to_model`); the readback is a no-op +
         // unnecessary risk. Mark populated so we don't keep checking.
+        //
+        // **Streaming preset** (`GridPreset::ProceduralStreaming`): the
+        // install path at `voxel/grid.rs:install_procedural_streaming_world`
+        // does NOT insert `ModelDataRender`, so this branch fires for the
+        // streaming preset as well — the CPU mirror stays empty under
+        // streaming. This is intentional: edits on streaming go through
+        // the R26 spatial-pointer path (per
+        // `docs/orchestrate/streaming-edit-w2/03-design.md` § 4) which
+        // lazily grows `voxels_cpu` / `blocks_cpu` / `chunks_cpu` at the
+        // GPU's slot-major spatial offsets. The pre-R26 verbatim flat-
+        // vec assignment at the body below would have scrambled the
+        // mirror layout under streaming; the early return prevents that.
         gpu.cpu_mirror_populated = true;
         return;
     }
@@ -8722,7 +8734,7 @@ pub fn validate_edit_mode() -> Result<String, String> {
     // Apply the scripted edit: set voxel (20, 12, 20) to a new emissive type.
     // This is in chunk (1, 0, 1), block (1, 3, 1), voxel (0, 0, 0).
     let new_type = VoxelTypeId(9);
-    world_data.set_voxel(bevy::prelude::IVec3::new(20, 12, 20), new_type);
+    world_data.set_voxel(bevy::prelude::IVec3::new(20, 12, 20), new_type, None);
 
     if world_data.pending_edits.batches.is_empty() {
         return Err("set_voxel produced no edit batch".into());
@@ -8865,7 +8877,7 @@ pub fn validate_runtime_edit_mode() -> Result<String, String> {
         (bevy::prelude::IVec3::new(21, 12, 20), new_type),
         (bevy::prelude::IVec3::new(36, 12, 36), new_type),
     ];
-    world_data.set_voxels_batch(&edits);
+    world_data.set_voxels_batch(&edits, None);
 
     // Gate 1 — the runtime path produced a non-empty edit batch.
     if world_data.pending_edits.batches.is_empty() {

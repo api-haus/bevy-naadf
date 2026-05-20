@@ -24,6 +24,7 @@
 //! arm of the existing `model_data.is_some()` ladder at `:2384-2566`).
 
 pub mod camera;
+pub mod chunk_index;
 pub mod chunk_source;
 pub mod noise_dispatch;
 pub mod noise_fastnoiselite;
@@ -45,6 +46,9 @@ use bevy::render::{ExtractSchedule, Render, RenderApp, RenderSystems};
 
 pub use camera::{
     install_streaming_camera_position, track_and_pin_camera, CameraAbsolutePosition,
+};
+pub use chunk_index::{
+    streaming_chunk_index, streaming_chunk_index_from_indirection, EMPTY_SLOT_IDX,
 };
 pub use chunk_source::{
     ChunkSource, NoiseChunkSource, ProceduralStaticActive, SegmentSourceKind,
