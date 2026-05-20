@@ -344,6 +344,25 @@ pub struct StreamingExtractRender {
     /// ~50 us per slot × up to 32 slots per shift = ~1.6 ms on shift
     /// frames; zero on steady-state non-shift frames.
     pub clear_on_bind_slots: Vec<SlotIndex>,
+    /// farlands-precision Phase 12
+    /// (`docs/orchestrate/farlands-precision/12b-architecture-v2-revised.md`
+    /// § F4 option a) — flat copy of [`Residency::window`]`.generations_buffer()`.
+    /// Same length and shape as [`Self::window_indirection`]: 512 u32s
+    /// (one per slot in the 16×2×16 window). The producer's pop helper
+    /// [`pop_admissions_batch_generation_validated`] uses this as the
+    /// pop-time generation mirror — Layer 3 of the three-layer
+    /// validation chain.
+    pub window_generations: Vec<u32>,
+    /// farlands-precision Phase 12
+    /// (`docs/orchestrate/farlands-precision/12b-architecture-v2-revised.md`
+    /// § Detailed touch list item 3) — mirror of
+    /// `Residency::max_segments_per_frame` (the CLI's
+    /// `--max-segments-per-frame` value, SSoT). Threaded through the extract
+    /// so the producer's pop helper knows the per-render-frame cap WITHOUT
+    /// hard-coding it on the render side. Per
+    /// `feedback-ssot-vs-agentic-divergence`, the residency-side field is
+    /// the single source of truth.
+    pub max_segments_per_frame: u32,
 }
 
 impl Default for StreamingExtractRender {
@@ -366,6 +385,11 @@ impl Default for StreamingExtractRender {
             cold_start_complete: false,
             w3_reseed_full_world: false,
             clear_on_bind_slots: Vec::new(),
+            window_generations: Vec::new(),
+            // Default = 0 so the no-streaming case skips the pop entirely
+            // (cap=0 → empty result). The streaming-active path overrides
+            // with the residency SSoT below.
+            max_segments_per_frame: 0,
         }
     }
 }
@@ -442,6 +466,47 @@ pub static PENDING_CLEAR_ON_BIND_SLOTS: std::sync::Mutex<Vec<SlotIndex>> =
 pub static PENDING_DISPATCHED_ONCE_SLOTS: std::sync::Mutex<Vec<(SlotIndex, u32)>> =
     std::sync::Mutex::new(Vec::new());
 
+/// farlands-precision Phase 12
+/// (`docs/orchestrate/farlands-precision/12b-architecture-v2-revised.md`) —
+/// cross-world admissions queue. Mirrors [`PENDING_DISPATCHED_ONCE_SLOTS`]'s
+/// shape but flows in the OPPOSITE direction: the **main world**
+/// `residency_driver` (tail block, post-`process_pending_admissions`)
+/// APPENDS per-frame admissions; the **render world** producer node
+/// (`render/construction/mod.rs::naadf_gpu_producer_node`, streaming branch)
+/// POPs up to `max_segments_per_frame` entries per render frame.
+///
+/// **Why static** (not on `StreamingExtractRender`): the per-render-frame
+/// extract pattern overwrites the resource each frame, so the v2-original
+/// design — drain at extract into the resource — loses entries when main
+/// runs at a faster cadence than render (the next main frame's
+/// `admissions_this_frame.clear()` at `residency.rs:529` wipes the Vec
+/// BEFORE the next render frame's extract observes it). Putting the queue
+/// in a cross-world `Mutex<HashMap<…>>` decouples it from the per-frame
+/// extract overwrite — it accumulates across multiple main frames and the
+/// producer pops at its own cadence. See `12b-architecture-v2-revised.md`
+/// § F1 (sub-option a) and § "Steady-state queue size walk".
+///
+/// **Why `HashMap<(SlotIndex, u32), WorldSegmentPos>`**: the key is
+/// `(slot, generation)` because the same slot can be re-bound to a
+/// different world segment with a bumped generation between main frames.
+/// Push-time consolidation in [`push_pending_admissions`] drops the older
+/// generation when a newer one arrives, so the queue holds at most one
+/// entry per slot at the LATEST generation. The value is the world segment
+/// that pairs with `(slot, gen)` — the producer needs it to compute
+/// `seg_origin_v` and to revalidate the binding via the
+/// `window_indirection` mirror at pop time. The HashMap dedups identical
+/// `(S, gen)` pushes across consecutive main frames (the canonical
+/// "main runs 2× render and re-picks the same 4 slots until the ACKs
+/// land" pattern — see Q4 race walk).
+///
+/// **Why `LazyLock`**: `HashMap::new()` is NOT a `const fn` in stable
+/// Rust (`RandomState::new()` pulls process entropy), so a plain `static`
+/// + `Mutex::new(HashMap::new())` won't compile. `LazyLock` is the stdlib
+/// pattern; stable since 1.80 (current toolchain is 1.95).
+pub static PENDING_ADMISSIONS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(SlotIndex, u32), WorldSegmentPos>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
 /// Producer-node helper: push a `(slot, generation)` pair onto
 /// `PENDING_DISPATCHED_ONCE_SLOTS` after a successful `render_queue.submit`.
 /// Public so `render/construction/mod.rs::naadf_gpu_producer_node` can call
@@ -457,6 +522,189 @@ pub static PENDING_DISPATCHED_ONCE_SLOTS: std::sync::Mutex<Vec<(SlotIndex, u32)>
 pub fn push_dispatched_once_ack(slot: SlotIndex, generation: u32) {
     if let Ok(mut acc) = PENDING_DISPATCHED_ONCE_SLOTS.lock() {
         acc.push((slot, generation));
+    }
+}
+
+/// farlands-precision Phase 12 — push a batch of per-frame admissions onto
+/// the cross-world [`PENDING_ADMISSIONS`] queue. Called from the **main
+/// world** at the tail of `residency_driver` after
+/// `process_pending_admissions` populates `Residency::admissions_this_frame`
+/// (drained via `std::mem::take`).
+///
+/// **Push-time consolidation** (the load-bearing race protection per F4
+/// option a): for each `(W_new, S, gen_new)` in `drained`, this function
+/// drops any existing `(S, gen_old)` entries with `gen_old < gen_new` from
+/// the HashMap. Single-threaded main-world ordering guarantees `gen_new`
+/// is the latest binding-generation for `S` at the moment of the push, so
+/// any prior in-flight entry for the same slot represents a stale binding
+/// (the slot was evicted-and-rebound between the prior push and this one).
+///
+/// After consolidation, the entry is upserted into the HashMap. Identical
+/// `(S, gen)` pushes (the canonical Q4 case — same slot, same generation,
+/// same world; no intervening ACK so the same 4 slots are re-picked) are
+/// idempotent — the HashMap insertion is just a no-op upsert at the same
+/// `(key, value)`.
+///
+/// See `docs/orchestrate/farlands-precision/12b-architecture-v2-revised.md`
+/// § Detailed touch list item 1 + § Q6 race walk.
+pub fn push_pending_admissions(
+    drained: Vec<(WorldSegmentPos, SlotIndex, u32)>,
+) {
+    if drained.is_empty() {
+        return;
+    }
+    let Ok(mut queue) = PENDING_ADMISSIONS.lock() else {
+        return;
+    };
+    for (world, slot, gen_new) in drained {
+        // Drop any existing `(slot, gen_old)` with `gen_old < gen_new`.
+        // The HashMap typically holds at most a few entries per slot
+        // (steady-state ≤ cap entries total under F1 (a)'s walk), so the
+        // scan is microseconds.
+        queue.retain(|(s_existing, g_existing), _| {
+            !(*s_existing == slot && *g_existing < gen_new)
+        });
+        // Upsert. Idempotent when `(slot, gen_new)` already present.
+        queue.insert((slot, gen_new), world);
+    }
+}
+
+/// farlands-precision Phase 12 — pop up to `cap` admissions from
+/// [`PENDING_ADMISSIONS`] for the render-world producer to dispatch.
+///
+/// Three validation layers run while the lock is held (cheapest first;
+/// mismatched entries are REMOVED from the HashMap so they don't linger):
+///
+/// 1. **Window bounds**: `world_seg - window_origin` must fall inside
+///    `[0, window_size[axis])` for every axis. If the seg-pos has
+///    drifted out of the camera window since push (a camera teleport
+///    between push and pop), drop the entry.
+/// 2. **Indirection match**: `window_indirection[pack(local)]` must equal
+///    `slot.0`. If the slot is no longer bound at this local position (the
+///    indirection table now points the local position at a different slot,
+///    OR the slot is unbound entirely — `EMPTY_SLOT`), drop the entry.
+/// 3. **Generation match** (F4 option a): `window_generations[slot.0 as usize]`
+///    must equal the entry's `gen`. The bind may still exist at this slot
+///    but at a DIFFERENT generation (the slot was evicted-and-rebound
+///    between push and pop; an older generation is stale). Drop on
+///    mismatch.
+///
+/// All three validations happen inside the same lock acquisition; mismatched
+/// entries are removed from the HashMap as we walk it. The validated
+/// candidates are sorted gen-descending then SlotIndex-ascending
+/// (deterministic order across runs); the first up to `cap` triples are
+/// removed from the HashMap and returned to the caller.
+///
+/// **Why pop-time generation revalidation exists** even though push-time
+/// consolidation already drops older-gen entries: belt-and-suspenders. If
+/// a future refactor breaks the push-time consolidation, the pop-time
+/// generation mirror catches the stale entry against the live extract's
+/// mirror. See `12b-architecture-v2-revised.md` § F4 option (a).
+pub fn pop_admissions_batch_generation_validated(
+    cap: usize,
+    window_indirection: &[u32],
+    window_generations: &[u32],
+    window_origin: bevy::math::IVec3,
+    window_size: [u32; 3],
+) -> Vec<(WorldSegmentPos, SlotIndex, u32)> {
+    if cap == 0 {
+        return Vec::new();
+    }
+    let Ok(mut queue) = PENDING_ADMISSIONS.lock() else {
+        return Vec::new();
+    };
+    // Collect (and drop mismatched) into a validated candidate Vec while
+    // holding the lock. Cheaper layers first so the predicate short-
+    // circuits on stale entries before touching the indirection/generation
+    // arrays.
+    //
+    // We collect into a Vec first because the HashMap iteration order is
+    // non-deterministic. Sorting + cap-take happens against the validated
+    // Vec; we then remove the chosen entries from the HashMap.
+    let mut to_remove: Vec<(SlotIndex, u32)> = Vec::new();
+    let mut validated: Vec<((SlotIndex, u32), WorldSegmentPos)> = Vec::new();
+    for ((slot, gen), world) in queue.iter() {
+        // Layer 1: window bounds.
+        let local = world.0 - window_origin;
+        if local.x < 0
+            || local.x >= window_size[0] as i32
+            || local.y < 0
+            || local.y >= window_size[1] as i32
+            || local.z < 0
+            || local.z >= window_size[2] as i32
+        {
+            to_remove.push((*slot, *gen));
+            continue;
+        }
+        // Layer 2: indirection match. `pack` mirrors `WindowedSlotMap::pack`
+        // — row-major X-fastest: `idx = (lz * y + ly) * x + lx`.
+        let idx = ((local.z as u32) * window_size[1] + (local.y as u32))
+            * window_size[0]
+            + (local.x as u32);
+        if let Some(actual_slot) = window_indirection.get(idx as usize).copied() {
+            if actual_slot != slot.0 {
+                to_remove.push((*slot, *gen));
+                continue;
+            }
+        } else {
+            // indirection buffer shorter than expected — treat as miss.
+            to_remove.push((*slot, *gen));
+            continue;
+        }
+        // Layer 3: generation match.
+        if let Some(actual_gen) = window_generations.get(slot.0 as usize).copied() {
+            if actual_gen != *gen {
+                to_remove.push((*slot, *gen));
+                continue;
+            }
+        } else {
+            // generations buffer shorter than expected — treat as miss.
+            to_remove.push((*slot, *gen));
+            continue;
+        }
+        validated.push(((*slot, *gen), *world));
+    }
+    // Remove the mismatched entries so they don't accumulate.
+    for key in to_remove {
+        queue.remove(&key);
+    }
+    // Sort validated gen-descending then SlotIndex-ascending (deterministic).
+    validated.sort_by(|a, b| {
+        // Descending by gen first (newer first).
+        b.0 .1
+            .cmp(&a.0 .1)
+            // Then ascending by slot for deterministic ordering at the
+            // same gen.
+            .then_with(|| a.0 .0 .0.cmp(&b.0 .0 .0))
+    });
+    let take = cap.min(validated.len());
+    let mut out = Vec::with_capacity(take);
+    for ((slot, gen), world) in validated.into_iter().take(take) {
+        queue.remove(&(slot, gen));
+        out.push((world, slot, gen));
+    }
+    out
+}
+
+/// farlands-precision Phase 12 — observability surface for
+/// [`super::residency::StreamingDiagnostics`] (mirror of
+/// [`pending_clear_on_bind_count`] / [`pending_dispatch_ack_count`]).
+///
+/// Returns the current depth of [`PENDING_ADMISSIONS`] (the cross-world
+/// admissions queue). A non-zero depth at frame N >> cold-start budget
+/// signals one of:
+/// - main world picked admissions but the render world hasn't fired enough
+///   render frames to drain them yet (the expected cadence-divergence case);
+/// - the producer is wedged on an early-return guard (pipelines not yet
+///   compiled / `WorldGpu` not yet allocated);
+/// - a teleport-burst just admitted many new segments and the queue is
+///   bounded at ≤ 2 × window_size during the burst (the F4 worst case).
+///
+/// Cheap O(1) under the existing Mutex. Lock poisoning returns 0 (best-effort).
+pub fn pending_admissions_count() -> usize {
+    match PENDING_ADMISSIONS.lock() {
+        Ok(q) => q.len(),
+        Err(_) => 0,
     }
 }
 
@@ -553,6 +801,10 @@ pub fn extract_streaming_state(
             cold_start_complete: false,
             w3_reseed_full_world: false,
             clear_on_bind_slots: Vec::new(),
+            // farlands-precision Phase 12 — static preset uses neither
+            // generations nor the per-frame admissions cap.
+            window_generations: Vec::new(),
+            max_segments_per_frame: 0,
         });
         return;
     }
@@ -618,7 +870,15 @@ pub fn extract_streaming_state(
     commands.insert_resource(StreamingExtractRender {
         streaming_mode_active: true,
         static_mode_active: false,
-        admissions_this_frame: residency.admissions_this_frame.clone(),
+        // farlands-precision Phase 12
+        // (`docs/orchestrate/farlands-precision/12b-architecture-v2-revised.md`
+        // § Load-bearing data-flow change) — the producer no longer reads
+        // `admissions_this_frame` off the extract. The drain moved to the
+        // tail of `residency_driver` (main world, every main frame), where
+        // it pushes into the cross-world `PENDING_ADMISSIONS` queue. The
+        // producer pops from that queue at its own cadence. We retain the
+        // field on the extract for layout/compat but populate it EMPTY here.
+        admissions_this_frame: Vec::new(),
         evictions_this_frame: residency.evictions_this_frame.clone(),
         noise_state,
         sea_level,
@@ -638,6 +898,16 @@ pub fn extract_streaming_state(
         // `PENDING_CLEAR_ON_BIND_SLOTS` directly (the cross-world
         // accumulator survives the Frame-0 `WorldGpu`-not-ready race).
         clear_on_bind_slots: Vec::new(),
+        // farlands-precision Phase 12 — clone the per-slot generations
+        // buffer parallel to `window_indirection`. The producer's pop
+        // helper uses this as the pop-time generation-mirror (Layer 3
+        // of the three-layer validation chain). 2 KB clone per frame.
+        window_generations: residency.window.generations_buffer().to_vec(),
+        // farlands-precision Phase 12 — mirror the residency's CLI-driven
+        // cap. SSoT lives in `Residency::max_segments_per_frame`
+        // (`residency.rs:90`). Per `feedback-ssot-vs-agentic-divergence`,
+        // never hard-code on the render side.
+        max_segments_per_frame: residency.max_segments_per_frame,
     });
 }
 

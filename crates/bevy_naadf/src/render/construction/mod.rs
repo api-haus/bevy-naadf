@@ -3174,7 +3174,34 @@ pub fn naadf_gpu_producer_node(
             return;
         };
 
-        let admissions = &streaming_extract.admissions_this_frame;
+        // farlands-precision Phase 12
+        // (`docs/orchestrate/farlands-precision/12b-architecture-v2-revised.md`)
+        // — pop up to `cap` admissions from the cross-world
+        // `PENDING_ADMISSIONS` queue. The pop helper performs the
+        // three-layer (window-bounds, indirection-match, generation-match)
+        // revalidation against this frame's extract mirrors, dropping any
+        // stale entries (the slot was rebound or evicted since push). The
+        // hard generation revalidation at `apply_dispatch_acks`
+        // (`residency.rs:828-836`) remains the final correctness layer
+        // for ACK consumption.
+        //
+        // Before Phase 12: `let admissions = &streaming_extract.admissions_this_frame;`
+        // After Phase 12: the producer pops from the cross-world queue
+        // populated by `residency_driver`'s tail drain — decoupling per-
+        // render-frame throughput from the main/render cadence ratio.
+        let cap = streaming_extract.max_segments_per_frame as usize;
+        let admissions: Vec<(crate::streaming::WorldSegmentPos, crate::streaming::SlotIndex, u32)> =
+            crate::streaming::pop_admissions_batch_generation_validated(
+                cap,
+                &streaming_extract.window_indirection,
+                &streaming_extract.window_generations,
+                streaming_extract.window_origin,
+                [
+                    crate::WORLD_SIZE_IN_SEGMENTS.x,
+                    crate::WORLD_SIZE_IN_SEGMENTS.y,
+                    crate::WORLD_SIZE_IN_SEGMENTS.z,
+                ],
+            );
         let evictions = &streaming_extract.evictions_this_frame;
         // streaming-world Phase 2.10 — pre-Phase-2.10 the streaming branch
         // used an `any_admissions_or_evictions` flag to drive the deferred-

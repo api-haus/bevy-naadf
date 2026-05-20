@@ -52,8 +52,10 @@ pub use chunk_source::{
 pub use noise_dispatch::{
     build_noise_terrain_params, build_noise_terrain_shader_src,
     create_noise_terrain_params_buffer, extract_streaming_state,
-    noise_terrain_layout_descriptor, pending_clear_on_bind_count,
-    pending_dispatch_ack_count, push_dispatched_once_ack,
+    noise_terrain_layout_descriptor, pending_admissions_count,
+    pending_clear_on_bind_count, pending_dispatch_ack_count,
+    pop_admissions_batch_generation_validated,
+    push_dispatched_once_ack, push_pending_admissions,
     queue_noise_terrain_pipeline, queue_noise_terrain_pipeline_with_handle,
     seed_noise_terrain_shader, clear_streaming_bound_slots,
     upload_window_indirection, NoiseTerrainParams, StreamingExtractRender,

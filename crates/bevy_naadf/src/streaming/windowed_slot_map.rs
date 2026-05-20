@@ -210,6 +210,21 @@ impl WindowedSlotMap {
             .unwrap_or(0)
     }
 
+    /// farlands-precision Phase 12 — slice the per-slot binding-generation
+    /// counters as a flat `&[u32]` of length `capacity()`. Mirrors the
+    /// existing [`Self::indirection_buffer`] accessor shape so the extract
+    /// can bulk-clone the buffer into the cross-world
+    /// [`StreamingExtractRender::window_generations`] mirror for pop-time
+    /// generation revalidation in `pop_admissions_batch_generation_validated`.
+    ///
+    /// See `docs/orchestrate/farlands-precision/12b-architecture-v2-revised.md`
+    /// § F4 (option a) for the rationale: the producer's pop helper
+    /// validates `(slot, gen)` against this mirror as the belt-and-suspenders
+    /// layer atop the push-time consolidation.
+    pub fn generations_buffer(&self) -> &[u32] {
+        &self.generations
+    }
+
     // --- atomic mutators (`&mut self`) -----------------------------------
 
     /// Atomically pop a free slot from the pool AND bind it to `world_seg`.

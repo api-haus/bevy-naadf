@@ -451,11 +451,23 @@ pub fn farlands_walkback_driver(
     }
 
     // Helpers — pure-fn settle predicate + transition.
+    //
+    // farlands-precision Phase 12 (iteration 1) — also require the
+    // cross-world `PENDING_ADMISSIONS` queue and the dispatch-ACK
+    // accumulator to be empty. Under v2 (this dispatch), main's
+    // `residency_driver` tail-drains `admissions_this_frame` into the
+    // cross-world queue every main frame, so the v1 predicate
+    // `admissions_this_frame.is_empty()` now holds trivially most of
+    // the time and is no longer a meaningful "no work pending" signal.
+    // The queue depth + ACK depth are the v2 analogues — both 0
+    // means no in-flight dispatch work.
     let settle_predicate_holds = || -> bool {
         let Some(res) = residency.as_deref() else { return false; };
         let diag = res.diagnostics();
         diag.camera_window_segments_unfulfilled == 0
             && res.admissions_this_frame.is_empty()
+            && crate::streaming::pending_admissions_count() == 0
+            && crate::streaming::pending_dispatch_ack_count() == 0
     };
 
     // Advance one tick within the sub-phase, evaluating the transition
@@ -709,7 +721,18 @@ pub fn farlands_walkback_driver(
             if state.distance_idx >= FARLANDS_DISTANCES.len() {
                 state.sub_phase = FarlandsSubPhase::AllDone;
             } else {
-                state.sub_phase = FarlandsSubPhase::SettleAtSpawn;
+                // farlands-precision Phase 12
+                // (`docs/orchestrate/farlands-precision/12b-architecture-v2-revised.md`
+                // § Q7 / F7) — re-enter `InitialWarmup` for each new
+                // distance so the `01-spawn-initial.png` capture doesn't
+                // inherit the prior distance's `03-spawn-after-walkback`
+                // residency state. The `state.initialised` latch
+                // (lines 441-451) is only set at first entry; subsequent
+                // re-entries replay only the InitialWarmup phase, not
+                // the init block. Predicate-driven exit
+                // (`settle_stable_ticks >= 4` OR `sub_ticks >=
+                // FARLANDS_WARMUP_TICKS`) terminates; no infinite loop.
+                state.sub_phase = FarlandsSubPhase::InitialWarmup;
             }
             state.sub_ticks = 0;
             state.settle_stable_ticks = 0;

@@ -563,6 +563,10 @@ pub fn residency_driver(
         // No segment change — but we may still have pending admissions from
         // the cold-start phase. Process up to `max_segments_per_frame` of them.
         process_pending_admissions(&mut residency);
+        // farlands-precision Phase 12 — drain into the cross-world queue
+        // INSIDE the same exclusive system. See the matching block at the
+        // end of this function for the load-bearing comment + rationale.
+        drain_admissions_to_pending_queue(&mut residency);
         return;
     }
 
@@ -707,6 +711,41 @@ pub fn residency_driver(
         diag.in_flight_slots,
         diag.dispatched_once_slots,
     );
+
+    // farlands-precision Phase 12 — drain main's per-frame admissions into
+    // the cross-world `PENDING_ADMISSIONS` queue WITHIN the same exclusive
+    // system so the next-frame `admissions_this_frame.clear()` at line ~529
+    // cannot wipe entries before the render world has a chance to pop.
+    //
+    // F1 sub-option (a) (drain at TAIL of residency_driver): single-system,
+    // structurally race-free. The push is idempotent under same-`(slot,gen)`
+    // re-presentations across consecutive main frames (the canonical case
+    // when main runs faster than render). The queue oscillates 0 ↔ cap
+    // entries at steady state; throughput becomes `cap × render_freq` instead
+    // of `cap × min(main_freq, render_freq)`.
+    //
+    // See `docs/orchestrate/farlands-precision/12b-architecture-v2-revised.md`
+    // § F1 + § Steady-state queue size walk.
+    drain_admissions_to_pending_queue(&mut residency);
+}
+
+/// farlands-precision Phase 12 — extracted helper called from both branches
+/// of `residency_driver` (no-shift path AND shift path) immediately after
+/// `process_pending_admissions` populates `admissions_this_frame`. Drains
+/// the Vec via `std::mem::take` and pushes the consolidated entries into
+/// the cross-world [`super::noise_dispatch::PENDING_ADMISSIONS`] queue.
+///
+/// Inline 3-line helper for the SAME exclusive-system body — the
+/// `process_pending_admissions(&mut residency)` call returns the borrow,
+/// and `std::mem::take(&mut residency.admissions_this_frame)` is a fresh
+/// non-overlapping mutable borrow on the same binding. Rust's NLL accepts
+/// this; no closure or split-borrow needed.
+fn drain_admissions_to_pending_queue(residency: &mut Residency) {
+    let drained: Vec<(WorldSegmentPos, SlotIndex, u32)> =
+        std::mem::take(&mut residency.admissions_this_frame);
+    if !drained.is_empty() {
+        super::noise_dispatch::push_pending_admissions(drained);
+    }
 }
 
 /// Pick up to `max_segments_per_frame` Generating slots in camera-distance
