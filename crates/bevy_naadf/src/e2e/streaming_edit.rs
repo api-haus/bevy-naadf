@@ -72,11 +72,17 @@ use crate::e2e::framebuffer::Framebuffer;
 /// `WorldGpu` race + WGSL pipeline compile.
 pub const STREAMING_EDIT_WARMUP_FRAMES: u32 = 200;
 
-/// Sphere brush radius in voxels. Design § 10.6: radius 6 ensures at
-/// least one MIXED block (sphere boundary intersects a 4³ block) so the
-/// edit path exercises the load-bearing voxel-pointer + block-pointer
-/// emission, not just the all-uniform optimisation.
-pub const STREAMING_EDIT_BRUSH_RADIUS: f32 = 6.0;
+/// Cube brush radius in voxels. Round-4 redirect — user direction:
+/// "rather large cube" so the cube footprint is visually unmistakeable in
+/// the diagnostic PNGs. Radius 8 (Chebyshev half-extent) produces a
+/// 16×16×16-voxel cube (1×1×1 chunks at worst-aligned, 2×2×2 chunks when
+/// straddling a chunk boundary). The centre block of the cube is fully
+/// inside the brush so the load-bearing block at `block_pos_flat = 0`
+/// is UNIFORM_FULL (or CHILD) of the brush type post-edit. Radius 8 also
+/// keeps the brush fully within the streaming-residency window's spawn
+/// segment (the brush extent [voxel ± 8] never crosses a 256-voxel
+/// segment boundary when centred at world voxel 2048).
+pub const STREAMING_EDIT_BRUSH_RADIUS: f32 = 8.0;
 
 /// Brush voxel type. Design § 10.6: first non-empty palette entry so
 /// `pre_block_state = UNIFORM_EMPTY (0) → post_block_state = CHILD (2) or
@@ -95,28 +101,41 @@ pub const STREAMING_EDIT_BEFORE_PNG: &str = "streaming_edit_before.png";
 pub const STREAMING_EDIT_AFTER_PNG: &str = "streaming_edit_after.png";
 
 // ---------------------------------------------------------------------------
-// Round 3 pre-warm constants (user-verification round 2 → round 3 redirect)
+// Round 4 pre-warm constants (post-W2-fix → walkback + birdseye redirect)
 // ---------------------------------------------------------------------------
 //
-// User feedback after round 2: "both captures show a corrupt chunk in the
-// same area". The corruption is the dist-50000 cold-start regime that
-// `farlands-walkback`'s pre-warm cycle is known to mask
-// (`docs/orchestrate/farlands-precision/21-brute-force-summary.md`). The
-// user's directive: "move camera like 50 000 units forward before
-// screenshotting anything in this test and doing edits".
+// Round-3 used a one-shot +50_000-voxel teleport-and-stay. After the W2
+// fix landed (impl-fix `05-impl-fix.md`) the gate still FAILed because
+// the +50k position puts brush world chunk-x = 3253, which overflows
+// `pack_chunk_pos`'s 11-bit X field (max 2047) at
+// `aadf/edit.rs:203-205`. The 11-bit truncation corrupts
+// `apply_chunk_change`'s chunk_pos → flood-fill writes to wrong chunk →
+// AADF flood-fill overwrites the brush. Per
+// `docs/orchestrate/streaming-edit-w2/06-diagnosis.md` Hypothesis 8.
 //
-// Mechanism — mirror `farlands_walkback::PRE_WARM_OFFSET_VOXELS = 50_000`
-// but as a one-shot teleport-and-stay (no walk-back to spawn). The brush
-// coord is re-derived to be in the post-pre-warm residency window so the
-// content-decode assertion still measures the W2 regression.
+// User direction (round 4): perform a **walkback** — pre-warm camera
+// +50_000 voxels forward (to fix the separate spawn-chunk cold-start
+// corruption), then -50_000 voxels back to spawn; finally reposition the
+// camera to a top-down birdseye over spawn looking at a "rather large
+// cube" brush. Round trip leaves the spawn chunk de-corrupted AND keeps
+// the brush coord inside the 11-bit safe range (spawn-area chunk_x = 128
+// well under 2047).
 
-/// `+X` voxel offset for the pre-warm teleport. Mirrors
-/// `farlands_walkback::PRE_WARM_OFFSET_VOXELS`. ~195 segments forward
-/// from spawn; well outside the post-spawn cold-start corruption regime
-/// the user observed in round 2; far below the f32 precision wall
-/// (2^23 ≈ 8.4M voxels) so the pre-warm itself doesn't introduce
-/// farlands artefacts.
+/// `+X` voxel offset for the round-4 walkback's forward leg. Mirrors
+/// `farlands_walkback::PRE_WARM_OFFSET_VOXELS` — ~195 segments forward
+/// from spawn; well outside the post-spawn cold-start corruption regime;
+/// far below the f32 precision wall (2^23 ≈ 8.4M voxels) so the walkback
+/// itself doesn't introduce farlands artefacts.
 pub const STREAMING_EDIT_PRE_WARM_OFFSET_VOXELS: i64 = 50_000;
+
+/// Camera Y offset above sea level for the round-4 birdseye final pose.
+/// Camera Y = `sea_level + STREAMING_EDIT_BIRDSEYE_Y_OFFSET` = 256 + 224
+/// = 480. World Y range is [0, 512) (= `WORLD_SIZE_IN_VOXELS.y = 512`);
+/// `cam_seg.y = 480 / 256 = 1` stays inside the streaming-residency
+/// window's Y extent (`WORLD_SIZE_IN_SEGMENTS.y = 2` → Y segments 0..1).
+/// Birdseye lookdown axis sees the brush at sea_level+32 = 288 from
+/// (256-32)/(480-288) = 192 voxels above; visually unambiguous.
+pub const STREAMING_EDIT_BIRDSEYE_Y_OFFSET: f32 = 224.0;
 
 /// Consecutive ticks where the post-pre-warm settle predicate
 /// (residency `unfulfilled == 0` AND `admissions_this_frame` empty AND no
@@ -167,7 +186,7 @@ static PRE_PNG_SAVED: AtomicBool = AtomicBool::new(false);
 static POST_PNG_SAVED: AtomicBool = AtomicBool::new(false);
 
 // ---------------------------------------------------------------------------
-// Round 3 pre-warm latches
+// Round 4 pre-warm latches (walkback + birdseye)
 // ---------------------------------------------------------------------------
 
 /// True once the streaming-window walk has been promoted (the pre-warm
@@ -175,24 +194,45 @@ static POST_PNG_SAVED: AtomicBool = AtomicBool::new(false);
 /// Latches off the redundant promotion calls.
 static PRE_WARM_WALK_PROMOTED: AtomicBool = AtomicBool::new(false);
 
-/// True once the +50_000-voxel teleport has been written to
-/// `CameraAbsolutePosition`. Latched off after the first successful write
-/// so subsequent ticks don't keep re-writing.
+/// True once the +50_000-voxel forward teleport (walkback leg 1) has been
+/// written to `CameraAbsolutePosition`. Latched off after the first
+/// successful write so subsequent ticks don't keep re-writing.
 static PRE_WARM_TELEPORTED: AtomicBool = AtomicBool::new(false);
 
-/// Consecutive ticks the post-teleport settle predicate has held.
-/// Cleared on any non-holding tick; pre-warm finishes when this reaches
-/// `STREAMING_EDIT_PRE_WARM_STABLE_TICKS`.
+/// Consecutive ticks the post-forward-teleport settle predicate has held.
+/// Cleared on any non-holding tick; advances to the walkback leg once this
+/// reaches `STREAMING_EDIT_PRE_WARM_STABLE_TICKS`.
 static PRE_WARM_SETTLE_STABLE: AtomicU32 = AtomicU32::new(0);
+
+/// True once the -50_000-voxel walkback teleport (walkback leg 2 — return
+/// to spawn) has been written to `CameraAbsolutePosition`. Round-4
+/// addition.
+static PRE_WARM_WALKBACK_TELEPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Consecutive ticks the post-walkback (at-spawn) settle predicate has
+/// held. Cleared on any non-holding tick; advances to the birdseye stage
+/// once this reaches `STREAMING_EDIT_PRE_WARM_STABLE_TICKS`. Round-4
+/// addition.
+static PRE_WARM_WALKBACK_SETTLE_STABLE: AtomicU32 = AtomicU32::new(0);
+
+/// True once the birdseye teleport (final pose — camera Y high, looking
+/// down at spawn) has been written to `CameraAbsolutePosition`. Round-4
+/// addition.
+static PRE_WARM_BIRDSEYE_POSED: AtomicBool = AtomicBool::new(false);
+
+/// Consecutive ticks the post-birdseye settle predicate has held. Cleared
+/// on any non-holding tick; pre-warm finishes when this reaches
+/// `STREAMING_EDIT_PRE_WARM_STABLE_TICKS`. Round-4 addition.
+static PRE_WARM_BIRDSEYE_SETTLE_STABLE: AtomicU32 = AtomicU32::new(0);
 
 /// Total ticks the pre-warm driver has run for. Used to enforce the
 /// `STREAMING_EDIT_PRE_WARM_MAX_TICKS` budget.
 static PRE_WARM_TICKS: AtomicU32 = AtomicU32::new(0);
 
-/// True once the pre-warm cycle (cold-start drain → walk drain → teleport
-/// → settle) is complete. The driver's `OasisWarmup` branch gates the
-/// transition to `OasisShootBefore` on this latch when
-/// `streaming_edit_mode = true`.
+/// True once the pre-warm cycle (cold-start drain → walk drain → +50k
+/// teleport → settle → -50k walkback → settle → birdseye pose → settle)
+/// is complete. The driver's `OasisWarmup` branch gates the transition to
+/// `OasisShootBefore` on this latch when `streaming_edit_mode = true`.
 static PRE_WARM_DONE: AtomicBool = AtomicBool::new(false);
 
 /// Captured residency origin X at the post-brush snapshot — read by
@@ -257,6 +297,10 @@ pub fn reset_edit_snapshot_latches() {
     PRE_WARM_WALK_PROMOTED.store(false, Ordering::SeqCst);
     PRE_WARM_TELEPORTED.store(false, Ordering::SeqCst);
     PRE_WARM_SETTLE_STABLE.store(0, Ordering::SeqCst);
+    PRE_WARM_WALKBACK_TELEPORTED.store(false, Ordering::SeqCst);
+    PRE_WARM_WALKBACK_SETTLE_STABLE.store(0, Ordering::SeqCst);
+    PRE_WARM_BIRDSEYE_POSED.store(false, Ordering::SeqCst);
+    PRE_WARM_BIRDSEYE_SETTLE_STABLE.store(0, Ordering::SeqCst);
     PRE_WARM_TICKS.store(0, Ordering::SeqCst);
     PRE_WARM_DONE.store(false, Ordering::SeqCst);
     POST_WARM_ORIGIN_X.store(i32::MIN, Ordering::SeqCst);
@@ -327,25 +371,29 @@ pub fn apply_streaming_edit_defaults(args: &mut crate::AppArgs) {
     // Layer onto streaming-window's defaults (preset install + camera
     // pin). NB: this also sets `streaming_window_mode = true` AND
     // `oasis_edit_visual_mode = true` — that's the ROUTING into the
-    // OasisXxx driver state machine. Round 2 of the gate-mechanism
-    // redirect kept the camera at the spawn pose throughout; round 3
-    // adds a +50_000-voxel pre-warm teleport BEFORE the pre-brush
-    // capture (see [`streaming_edit_pre_warm_driver`]) so the captures
-    // are taken at a non-corrupt chunk regime that mirrors
-    // `farlands-walkback`'s post-pre-warm steady state. The brush coord
-    // is re-derived to be inside the post-pre-warm residency window
-    // (see [`streaming_edit_brush_world_voxel`]).
+    // OasisXxx driver state machine.
+    //
+    // Round 4 redirect (post-W2-fix): perform a **walkback** — pre-warm
+    // camera +50k voxels forward (Stages B-E), then -50k voxels back to
+    // spawn (Stages F-G), then reposition camera to top-down birdseye
+    // over spawn (Stages H-I). The +50k forward teleport fixes the
+    // separate spawn-chunk cold-start corruption (per user direction); the
+    // -50k return keeps the brush coord inside the 11-bit pack_chunk_pos
+    // safe range (spawn-area chunk_x = 128 ≪ 2047) per
+    // `06-diagnosis.md` Hypothesis 8. The birdseye pose produces a
+    // visually unmistakeable diagnostic PNG of the cube brush against
+    // the spawn-area terrain.
     super::streaming_window::apply_streaming_window_defaults(args);
     args.streaming_edit_mode = true;
     reset_edit_snapshot_latches();
     println!(
         "e2e_render --gate streaming-edit: layered on streaming-window defaults; \
          cold-start drain = {STREAMING_EDIT_WARMUP_FRAMES} frames (via OASIS_WARMUP_FRAMES); \
-         pre-warm teleport = +{STREAMING_EDIT_PRE_WARM_OFFSET_VOXELS} voxels along +X \
-         (mirrors `farlands-walkback::PRE_WARM_OFFSET_VOXELS`); \
-         brush coord = world centre voxel + pre-warm offset = \
-         (2048+{STREAMING_EDIT_PRE_WARM_OFFSET_VOXELS}, sea_level+32, 2048); \
-         brush radius = {STREAMING_EDIT_BRUSH_RADIUS} voxels, type = {STREAMING_EDIT_BRUSH_TYPE}; \
+         round-4 walkback = +{STREAMING_EDIT_PRE_WARM_OFFSET_VOXELS} then \
+         -{STREAMING_EDIT_PRE_WARM_OFFSET_VOXELS} voxels along ±X (returns to spawn); \
+         final birdseye pose Y = sea_level + {STREAMING_EDIT_BIRDSEYE_Y_OFFSET}; \
+         brush = CUBE at spawn-area (2048, sea_level+32, 2048), \
+         radius = {STREAMING_EDIT_BRUSH_RADIUS} voxels (Chebyshev half-extent), type = {STREAMING_EDIT_BRUSH_TYPE}; \
          content-decode assertion FAILs if post-brush block state at the \
          brush's spatial address equals pre-brush block state."
     );
@@ -355,35 +403,34 @@ pub fn apply_streaming_edit_defaults(args: &mut crate::AppArgs) {
 // Brush invocation
 // ---------------------------------------------------------------------------
 
-/// Compute the brush's world-space voxel coord. Mirrors
-/// `install_procedural_streaming_world` (`voxel/grid.rs:211-215`): camera
-/// spawns at `(cx, sea_level + 32, cz)` where `cx = cz =
-/// WORLD_SIZE_IN_VOXELS.x * 0.5 = 2048`. The streaming-edit gate then
-/// pre-warms the camera by `+STREAMING_EDIT_PRE_WARM_OFFSET_VOXELS` along
-/// +X (see [`streaming_edit_pre_warm_driver`]), so the brush coord is
-/// `(2048 + pre_warm_offset, sea_level + 32, 2048)` — placed AT the
-/// post-pre-warm camera centre. This guarantees:
+/// Compute the brush's world-space voxel coord. Round-4 redirect: the
+/// walkback returns the camera to spawn — brush is placed AT the spawn
+/// pose (no `+50_000` offset).
 ///
-/// - The brush coord is in the post-pre-warm residency window (which
-///   centres on the camera segment per `target_origin_for_camera_seg`).
-/// - The brush coord's local-segment is `(window_size/2, cam_y_seg,
-///   window_size/2) = (8, 1, 8)` — the same local-segment as round 2's
-///   spawn-pose brush, so the `pack` formula (and hence the indirection
-///   lookup) is invariant under the pre-warm teleport.
+/// Mirrors `install_procedural_streaming_world` (`voxel/grid.rs:211-215`):
+/// camera spawns at `(cx, sea_level + 32, cz)` where `cx = cz =
+/// WORLD_SIZE_IN_VOXELS.x * 0.5 = 2048`. The brush coord
+/// `(2048, sea_level + 32, 2048) = (2048, 288, 2048)` (for default
+/// `sea_level = 256`) guarantees:
+///
+/// - All chunk_pos components ≤ 2047: chunk_pos = `(128, 18, 128)` — well
+///   under the 11-bit pack_chunk_pos limit of 2047 (the round-3 failure
+///   mode at +50k had chunk_x = 3253 which truncated to 1205 and
+///   corrupted `apply_chunk_change` per `06-diagnosis.md` Hypothesis 8).
+/// - Post-walkback the residency origin is back at `(0, 0, 0)` (centred
+///   on the camera segment `(8, 1, 8)` → `origin = (0, 0, 0)` per
+///   `target_origin_for_camera_seg`); world_seg = `(8, 1, 8)` →
+///   local_seg = `(8, 1, 8)` → pack = `8 + 16 + 256 = 280`.
 /// - The brush coord is at `sea_level + 32 = 288` above the heightmap
-///   (terrain peaks around `sea_level + amplitude = 320` but the camera
-///   stays above terrain in the streaming preset's open-X-corridor), so
-///   the pre-brush block is UNIFORM_EMPTY and a place brush forces the
-///   state transition the assertion can latch onto.
+///   (terrain peaks around `sea_level + amplitude = 320` but spawn-area
+///   y=288 is comfortably above), so the pre-brush block is UNIFORM_EMPTY
+///   and a place brush forces the state transition the assertion can
+///   latch onto.
 pub fn streaming_edit_brush_world_voxel(sea_level: f32) -> Vec3 {
     let cx = (crate::WORLD_SIZE_IN_VOXELS.x as f32) * 0.5;
     let cz = (crate::WORLD_SIZE_IN_VOXELS.z as f32) * 0.5;
     let cy = sea_level + 32.0;
-    Vec3::new(
-        cx + STREAMING_EDIT_PRE_WARM_OFFSET_VOXELS as f32,
-        cy,
-        cz,
-    )
+    Vec3::new(cx, cy, cz)
 }
 
 /// Convert the brush's world voxel coord to the world-CHUNK position the
@@ -397,11 +444,13 @@ fn brush_world_chunk_pos(brush_world_voxel: Vec3) -> [u32; 3] {
     ]
 }
 
-/// Apply the place-sphere brush at the streaming-preset world centre.
-/// Mirror of `oasis_edit_visual::apply_erase_brush` (production runtime
-/// path — `crate::editor::tools::sphere_brush`). Takes the live
-/// `Residency` so the brush's R26 CPU edit path routes through the
-/// streaming page-table.
+/// Apply the place-cube brush at the streaming-preset world centre
+/// (spawn pose post-walkback). Round-4 redirect: cube brush (NOT sphere)
+/// at large radius so the cube footprint is visually unmistakeable in
+/// the diagnostic PNGs. Mirror of `oasis_edit_visual::apply_erase_brush`
+/// (production runtime path — `crate::editor::tools::cube_brush`). Takes
+/// the live `Residency` so the brush's R26 CPU edit path routes through
+/// the streaming page-table.
 fn apply_streaming_edit_brush(
     world_data: &mut crate::world::data::WorldData,
     sea_level: f32,
@@ -412,13 +461,14 @@ fn apply_streaming_edit_brush(
     let ty = crate::voxel::VoxelTypeId(STREAMING_EDIT_BRUSH_TYPE);
     let is_erase = false;
     println!(
-        "e2e_render --streaming-edit: applying place sphere — centre {:?}, \
-         radius {radius:.1} voxels, type {STREAMING_EDIT_BRUSH_TYPE}, sea_level {sea_level:.1}",
+        "e2e_render --streaming-edit: applying place cube — centre {:?}, \
+         radius {radius:.1} voxels (Chebyshev half-extent), type \
+         {STREAMING_EDIT_BRUSH_TYPE}, sea_level {sea_level:.1}",
         centre,
     );
     let v_before = world_data.voxels_cpu.len();
     let b_before = world_data.blocks_cpu.len();
-    crate::editor::tools::sphere_brush(world_data, centre, radius, ty, is_erase, residency);
+    crate::editor::tools::cube_brush(world_data, centre, radius, ty, is_erase, residency);
     let v_after = world_data.voxels_cpu.len();
     let b_after = world_data.blocks_cpu.len();
     let batches = world_data.pending_edits.batches.len();
@@ -431,7 +481,7 @@ fn apply_streaming_edit_brush(
         voxel_records += batch.changed_voxels.len() / 33;
     }
     println!(
-        "e2e_render --streaming-edit: sphere_brush returned — pending_edits batches {batches}, \
+        "e2e_render --streaming-edit: cube_brush returned — pending_edits batches {batches}, \
          changed_chunks {chunk_records}, changed_blocks {block_records}, changed_voxels {voxel_records}; \
          voxels_cpu {v_before}→{v_after} (+{}), blocks_cpu {b_before}→{b_after} (+{})",
         v_after.saturating_sub(v_before),
@@ -556,21 +606,25 @@ pub fn apply_brush_and_request_post_snapshot(
 // Round 3 pre-warm driver — teleport camera +50_000 voxels before captures
 // ---------------------------------------------------------------------------
 
-/// `Update` system — drives the pre-warm cycle that takes the camera from
-/// the streaming preset's spawn pose `(2048, 288, 2048)` to the post-warm
-/// pose `(2048 + STREAMING_EDIT_PRE_WARM_OFFSET_VOXELS, 288, 2048)` before
-/// the pre-brush framebuffer + GPU snapshot.
+/// `Update` system — drives the round-4 walkback + birdseye pre-warm
+/// cycle that prepares the camera for the diagnostic capture. The
+/// streaming preset spawn pose is `(2048, sea_level + 32, 2048)`; the
+/// cycle round-trips to `+50_000` and back, then poses the camera in the
+/// sky over spawn for a top-down view of a "rather large cube" brush.
 ///
-/// **Why a pre-warm?** Round 2's diagnostic PNGs showed a corrupt chunk
-/// near the spawn pose — the same dist-50000-cold-start regime that the
-/// `farlands-walkback` gate's `PRE_WARM_OFFSET_VOXELS = 50_000` cycle is
-/// known to mask
-/// (`docs/orchestrate/farlands-precision/21-brute-force-summary.md`).
-/// Mirroring that pre-warm pattern here puts the captures in the same
-/// "post-50k-walkback warm regime" the user has already accepted as
-/// clean.
+/// **Why a walkback (round 4)?** Round 3's one-shot +50_000 teleport
+/// fixed the spawn-pose cold-start corruption but pushed the brush to
+/// world chunk x = 3253 — overflowing `pack_chunk_pos`'s 11-bit X field
+/// (max 2047) at `aadf/edit.rs:203-205`. The 11-bit truncation corrupted
+/// `apply_chunk_change`'s chunk_pos, causing AADF flood-fill to overwrite
+/// the brush's correctly-written voxel post-`apply_voxel_change` (per
+/// `06-diagnosis.md` Hypothesis 8). User direction: do a +50k forward
+/// (fixes the separate spawn-chunk cold-start corruption) then -50k back
+/// (restores the brush coord to spawn-area chunk x = 128, well under the
+/// 11-bit limit). After the round trip the spawn chunk is de-corrupted
+/// AND the brush coord stays in `pack_chunk_pos` safe range.
 ///
-/// **Mechanism (5 stages — driven from the same Update tick):**
+/// **Mechanism (9 stages — driven from the same Update tick):**
 ///
 /// 1. Stage A — cold-start drain at spawn pose. Inherits the existing
 ///    `pin_streaming_window_camera` pre-walk arm. We wait for
@@ -578,30 +632,46 @@ pub fn apply_brush_and_request_post_snapshot(
 ///    predicate (cold_start_complete + admissions empty + queues drained).
 /// 2. Stage B — promote the camera-walk. Calls
 ///    `streaming_window::promote_camera_to_walk()` which latches
-///    `CAMERA_WALKED = true` and seeds `WALK_TICKS_REMAINING = 256`.
-///    This kicks `pin_streaming_window_camera` out of its pre-walk arm
-///    (which would HARD-PIN Transform to the spawn pose every tick and
-///    undo our teleport).
+///    `CAMERA_WALKED = true` and seeds `WALK_TICKS_REMAINING = 256`. This
+///    kicks `pin_streaming_window_camera` out of its pre-walk arm (which
+///    would HARD-PIN Transform to the spawn pose every tick and undo our
+///    teleport).
 /// 3. Stage C — drain the natural walk. The pin's walk arm adds +4 voxels
 ///    per tick; after 256 ticks Transform has moved +1024 voxels in X and
 ///    `WALK_TICKS_REMAINING == 0`. From that point forward
 ///    `pin_streaming_window_camera` is a no-op (post-walk arm holds the
 ///    Transform untouched), so `track_and_pin_camera` is the sole
 ///    authority over Transform.
-/// 4. Stage D — teleport via `CameraAbsolutePosition`. Write
+/// 4. Stage D — **forward teleport** via `CameraAbsolutePosition`. Write
 ///    `pos_int = (2048 + 50_000, sea_level + 32, 2048)`,
 ///    `pos_frac = ZERO`. `track_and_pin_camera` reads this on the same
 ///    tick and re-pins Transform to the new window-local frame; the
 ///    `residency_driver` (PreUpdate next tick) detects the camera-segment
 ///    crossing and shifts the residency origin to centre on the new
-///    position.
-/// 5. Stage E — settle at the post-warm pose. Wait for the residency
-///    settle predicate to hold for `STREAMING_EDIT_PRE_WARM_STABLE_TICKS`
-///    consecutive ticks. Once stable, capture the residency origin into
-///    the static latches (`POST_WARM_ORIGIN_X/Y/Z`) and set
-///    `PRE_WARM_DONE = true`. The driver's `OasisWarmup → OasisShootBefore`
-///    transition observes this latch and proceeds to the pre-brush
-///    capture.
+///    position. This fixes the separate spawn-chunk cold-start corruption
+///    (the camera goes through the corrupt regime and out the other side).
+/// 5. Stage E — settle at the +50k pose. Wait for the residency settle
+///    predicate to hold for `STREAMING_EDIT_PRE_WARM_STABLE_TICKS`
+///    consecutive ticks.
+/// 6. Stage F — **walkback teleport** via `CameraAbsolutePosition`. Write
+///    `pos_int = (2048, sea_level + 32, 2048)`. Residency origin will
+///    shift back to `(0, 0, 0)` (centring on spawn segment `(8, 1, 8)`).
+///    The spawn-area chunks re-admit; the residency state is now a
+///    fresh spawn-pose cold-start (but the absolute world-chunk
+///    coordinates of any brush are now `(128, 18, 128)` — within the
+///    11-bit `pack_chunk_pos` safe range).
+/// 7. Stage G — settle at the spawn pose. Same predicate as Stage E.
+/// 8. Stage H — **birdseye teleport** via `CameraAbsolutePosition`.
+///    Write `pos_int = (2048, sea_level + STREAMING_EDIT_BIRDSEYE_Y_OFFSET,
+///    2048)` — camera Y raised to the top of the world for a top-down
+///    view. X/Z unchanged (still over spawn). The rotation is set by
+///    `pin_streaming_edit_birdseye` (a separate Update system running
+///    `.after(track_and_pin_camera)`).
+/// 9. Stage I — settle at the birdseye pose. Captures the residency
+///    origin into `POST_WARM_ORIGIN_X/Y/Z` for the post-App decode
+///    (should be `(0, 0, 0)` post-walkback). Sets `PRE_WARM_DONE = true`.
+///    The driver's `OasisWarmup → OasisShootBefore` transition observes
+///    this latch and proceeds to the pre-brush capture.
 ///
 /// Inactive on non-streaming-edit gates (early-returns on the mode flag).
 /// Idempotent — runs every tick; the per-stage latches gate the work so
@@ -673,7 +743,8 @@ pub fn streaming_edit_pre_warm_driver(
         return;
     }
 
-    // Stage C — wait for the natural walk to drain.
+    // Stage C — wait for the natural walk to drain, then Stage D — forward
+    // teleport to +50_000.
     if !PRE_WARM_TELEPORTED.load(Ordering::SeqCst) {
         if super::streaming_window::walk_ticks_remaining() > 0 {
             return;
@@ -683,8 +754,7 @@ pub fn streaming_edit_pre_warm_driver(
         // Stage D — write the +50_000 teleport into
         // `CameraAbsolutePosition`. The streaming preset spawn is
         // `(2048, sea_level + 32, 2048)`; we add the pre-warm offset
-        // along +X. Y is preserved at `sea_level + 32` so the camera
-        // stays above the heightmap.
+        // along +X. Y is preserved at `sea_level + 32`.
         let target_x: i32 = (crate::WORLD_SIZE_IN_VOXELS.x as i32) / 2
             + STREAMING_EDIT_PRE_WARM_OFFSET_VOXELS as i32;
         let target_y: i32 = (args.sea_level as i32) + 32;
@@ -698,7 +768,7 @@ pub fn streaming_edit_pre_warm_driver(
             PRE_WARM_SETTLE_STABLE.store(0, Ordering::SeqCst);
             println!(
                 "e2e_render --streaming-edit: Stage C → D — walk drain \
-                 complete (walk_ticks_remaining=0); teleported \
+                 complete (walk_ticks_remaining=0); FORWARD-teleported \
                  CameraAbsolutePosition.pos_int to ({}, {}, {}) (+{} \
                  voxels along +X from spawn). Residency will follow on \
                  next PreUpdate tick.",
@@ -726,12 +796,99 @@ pub fn streaming_edit_pre_warm_driver(
         return;
     }
 
-    // Stage E — post-teleport settle. Each tick: if the settle
-    // predicate holds, increment the consecutive counter; otherwise
-    // reset. Once we hit STREAMING_EDIT_PRE_WARM_STABLE_TICKS in a row,
-    // capture origin + set PRE_WARM_DONE.
+    // Stage E — post-forward-teleport settle. Once stable for
+    // STREAMING_EDIT_PRE_WARM_STABLE_TICKS ticks, fire Stage F
+    // (walkback teleport) on the next tick.
+    if !PRE_WARM_WALKBACK_TELEPORTED.load(Ordering::SeqCst) {
+        if settle_predicate_holds(res) {
+            let next = PRE_WARM_SETTLE_STABLE
+                .fetch_add(1, Ordering::SeqCst)
+                .saturating_add(1);
+            if next >= STREAMING_EDIT_PRE_WARM_STABLE_TICKS {
+                // Stage F — WALKBACK teleport. Write the spawn pose back
+                // into `CameraAbsolutePosition`. The residency origin
+                // will shift back to `(0, 0, 0)` per
+                // `target_origin_for_camera_seg(cam_seg=(8,1,8))`.
+                let target_x: i32 = (crate::WORLD_SIZE_IN_VOXELS.x as i32) / 2;
+                let target_y: i32 = (args.sea_level as i32) + 32;
+                let target_z: i32 = (crate::WORLD_SIZE_IN_VOXELS.z as i32) / 2;
+                if let Some(ref mut ap) = abs_pos {
+                    ap.pos_int = IVec3::new(target_x, target_y, target_z);
+                    ap.pos_frac = Vec3::ZERO;
+                    PRE_WARM_WALKBACK_TELEPORTED.store(true, Ordering::SeqCst);
+                    PRE_WARM_WALKBACK_SETTLE_STABLE.store(0, Ordering::SeqCst);
+                    println!(
+                        "e2e_render --streaming-edit: Stage E → F — \
+                         post-forward-teleport settle held for {} ticks \
+                         (residency origin = {:?}); WALKBACK-teleported \
+                         CameraAbsolutePosition.pos_int to ({}, {}, {}) \
+                         (-{} voxels along +X — return to spawn pose). \
+                         Residency will follow on next PreUpdate tick.",
+                        next,
+                        res.origin(),
+                        target_x,
+                        target_y,
+                        target_z,
+                        STREAMING_EDIT_PRE_WARM_OFFSET_VOXELS,
+                    );
+                }
+            }
+        } else {
+            PRE_WARM_SETTLE_STABLE.store(0, Ordering::SeqCst);
+        }
+        return;
+    }
+
+    // Stage G — post-walkback (at-spawn) settle. Once stable, fire
+    // Stage H (birdseye teleport).
+    if !PRE_WARM_BIRDSEYE_POSED.load(Ordering::SeqCst) {
+        if settle_predicate_holds(res) {
+            let next = PRE_WARM_WALKBACK_SETTLE_STABLE
+                .fetch_add(1, Ordering::SeqCst)
+                .saturating_add(1);
+            if next >= STREAMING_EDIT_PRE_WARM_STABLE_TICKS {
+                // Stage H — BIRDSEYE teleport. Raise camera Y to
+                // `sea_level + STREAMING_EDIT_BIRDSEYE_Y_OFFSET`. X/Z
+                // stay over spawn so we look DOWN at the brush coord.
+                // Rotation is set by `pin_streaming_edit_birdseye` which
+                // runs `.after(track_and_pin_camera)`.
+                let target_x: i32 = (crate::WORLD_SIZE_IN_VOXELS.x as i32) / 2;
+                let target_y: i32 = (args.sea_level as i32)
+                    + STREAMING_EDIT_BIRDSEYE_Y_OFFSET as i32;
+                let target_z: i32 = (crate::WORLD_SIZE_IN_VOXELS.z as i32) / 2;
+                if let Some(ref mut ap) = abs_pos {
+                    ap.pos_int = IVec3::new(target_x, target_y, target_z);
+                    ap.pos_frac = Vec3::ZERO;
+                    PRE_WARM_BIRDSEYE_POSED.store(true, Ordering::SeqCst);
+                    PRE_WARM_BIRDSEYE_SETTLE_STABLE.store(0, Ordering::SeqCst);
+                    println!(
+                        "e2e_render --streaming-edit: Stage G → H — \
+                         post-walkback (at-spawn) settle held for {} \
+                         ticks (residency origin = {:?}); BIRDSEYE-\
+                         teleported CameraAbsolutePosition.pos_int to \
+                         ({}, {}, {}) (Y raised by {} for top-down view). \
+                         pin_streaming_edit_birdseye will now set the \
+                         look-down rotation.",
+                        next,
+                        res.origin(),
+                        target_x,
+                        target_y,
+                        target_z,
+                        STREAMING_EDIT_BIRDSEYE_Y_OFFSET,
+                    );
+                }
+            }
+        } else {
+            PRE_WARM_WALKBACK_SETTLE_STABLE.store(0, Ordering::SeqCst);
+        }
+        return;
+    }
+
+    // Stage I — post-birdseye settle. Same predicate; when held for
+    // STREAMING_EDIT_PRE_WARM_STABLE_TICKS, capture origin + set
+    // PRE_WARM_DONE.
     if settle_predicate_holds(res) {
-        let next = PRE_WARM_SETTLE_STABLE
+        let next = PRE_WARM_BIRDSEYE_SETTLE_STABLE
             .fetch_add(1, Ordering::SeqCst)
             .saturating_add(1);
         if next >= STREAMING_EDIT_PRE_WARM_STABLE_TICKS {
@@ -741,7 +898,7 @@ pub fn streaming_edit_pre_warm_driver(
             POST_WARM_ORIGIN_Z.store(origin.z, Ordering::SeqCst);
             PRE_WARM_DONE.store(true, Ordering::SeqCst);
             println!(
-                "e2e_render --streaming-edit: Stage E DONE — post-warm \
+                "e2e_render --streaming-edit: Stage I DONE — birdseye \
                  settle predicate held for {} consecutive ticks; \
                  residency origin = {:?}; total pre-warm ticks = {}. \
                  Driver will now proceed to OasisShootBefore for the \
@@ -752,7 +909,7 @@ pub fn streaming_edit_pre_warm_driver(
             );
         }
     } else {
-        PRE_WARM_SETTLE_STABLE.store(0, Ordering::SeqCst);
+        PRE_WARM_BIRDSEYE_SETTLE_STABLE.store(0, Ordering::SeqCst);
     }
 
     // Budget guard — if we exceed STREAMING_EDIT_PRE_WARM_MAX_TICKS, give
@@ -778,6 +935,66 @@ pub fn streaming_edit_pre_warm_driver(
             res.diagnostics().camera_window_segments_unfulfilled,
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Round 4 birdseye pin — set rotation to look DOWN once Stage H reached
+// ---------------------------------------------------------------------------
+
+/// `Update` system — once the round-4 pre-warm reaches Stage H (birdseye
+/// teleport), set the camera's **rotation** to look straight down at the
+/// brush coord at sea_level + 32.
+///
+/// **Translation is owned by `streaming::track_and_pin_camera`**, not by
+/// this system. The pre-warm driver writes the birdseye Y into
+/// `CameraAbsolutePosition` at Stage H; `track_and_pin_camera` then
+/// re-pins `Transform.translation` to window-local each tick. We only
+/// touch `Transform.rotation` here so the spawn-pose rotation (looking
+/// forward at the streaming-preset's spawn pose) doesn't persist into
+/// the post-Stage-H captures.
+///
+/// Mirror of `farlands_walkback::pin_farlands_camera` (rotation-only pin
+/// running `.after(track_and_pin_camera)`).
+///
+/// Inactive when `streaming_edit_mode = false` OR `PRE_WARM_BIRDSEYE_POSED
+/// = false` (only fires once Stage H has been reached so the spawn-pose
+/// pre-walkback rotation isn't overwritten too early).
+pub fn pin_streaming_edit_birdseye(
+    args: Option<Res<crate::AppArgs>>,
+    abs_pos: Option<Res<crate::streaming::CameraAbsolutePosition>>,
+    residency: Option<Res<crate::streaming::Residency>>,
+    mut camera: Single<&mut Transform, With<Camera3d>>,
+) {
+    let Some(args) = args else { return; };
+    if !args.streaming_edit_mode {
+        return;
+    }
+    if !PRE_WARM_BIRDSEYE_POSED.load(Ordering::SeqCst) {
+        return;
+    }
+    let (Some(abs_pos), Some(residency)) = (abs_pos.as_deref(), residency.as_deref())
+    else {
+        return;
+    };
+
+    // Compute the look-at target in window-local space (same frame the
+    // Transform lives in after `track_and_pin_camera`).
+    let world_pos = abs_pos.to_world();
+    let brush_world = streaming_edit_brush_world_voxel(args.sea_level);
+    let origin_voxels = (residency.origin()
+        * crate::streaming::SEGMENT_VOXELS)
+        .as_vec3();
+    let local_pos = world_pos - origin_voxels;
+    let local_look = brush_world - origin_voxels;
+
+    // `looking_at` with `Vec3::X` as the up reference builds a rotation
+    // that points the camera-forward axis at `local_look` (the brush
+    // coord, directly below the camera) and keeps the framebuffer's
+    // up-direction aligned toward +Z. KEEP the rotation; the translation
+    // is owned by `track_and_pin_camera`.
+    let new_pose =
+        Transform::from_translation(local_pos).looking_at(local_look, Vec3::X);
+    camera.rotation = new_pose.rotation;
 }
 
 // ---------------------------------------------------------------------------
@@ -1074,42 +1291,38 @@ pub fn assert_streaming_edit() -> Result<String, String> {
     let _ = (&pre_voxels, &post_chunks);
 
     // Brush coord — fixed for the gate, mirroring the streaming preset's
-    // camera spawn PLUS the round-3 pre-warm offset along +X. Default
-    // sea_level = 256.0; we hard-code the world voxel rather than reading
-    // args (this runs post-App). The Y component (`256 + 32 = 288`) is
-    // identical to round 2; only X shifts by
-    // `STREAMING_EDIT_PRE_WARM_OFFSET_VOXELS = 50_000`. The brush coord
-    // is the post-pre-warm camera centre — see
-    // [`streaming_edit_brush_world_voxel`] for the rationale.
-    let pre_warm_x: u32 = STREAMING_EDIT_PRE_WARM_OFFSET_VOXELS as u32; // = 50_000
-    let brush_world_voxel: [u32; 3] = [2048 + pre_warm_x, 256 + 32, 2048]; // = [52048, 288, 2048]
+    // camera spawn pose (round-4 walkback returns the camera to spawn).
+    // Default sea_level = 256.0; we hard-code the world voxel rather than
+    // reading args (this runs post-App). Brush at spawn = (2048, 288,
+    // 2048) → chunk_pos = (128, 18, 128) — all components well under
+    // `pack_chunk_pos`'s 11-bit X limit (2047), so no overflow.
+    let brush_world_voxel: [u32; 3] = [2048, 256 + 32, 2048]; // = [2048, 288, 2048]
     let chunk_pos: [u32; 3] = [
-        brush_world_voxel[0] / 16, // = 52048 / 16 = 3253
+        brush_world_voxel[0] / 16, // = 2048 / 16 = 128
         brush_world_voxel[1] / 16, // = 288 / 16 = 18
         brush_world_voxel[2] / 16, // = 2048 / 16 = 128
     ];
     let chunks_per_seg: u32 = 16;
     // World-segment coord — used both for cold-start residency-check
     // diagnostics AND as the source for the local-segment translation
-    // below. Pre-round-3 the variable was named `seg_local` and the gate
-    // worked because at the spawn pose `origin = (0, 0, 0)` so
-    // `world_seg == local_seg`. Post-round-3 the camera teleports
-    // `+50_000` voxels along +X, so the residency origin shifts to
-    // centre the camera (per `target_origin_for_camera_seg`) and the
-    // two no longer coincide. The fix: derive `local_seg` explicitly
+    // below. Round-4 walkback returns the camera to spawn → residency
+    // origin = `(0, 0, 0)` (per `target_origin_for_camera_seg(cam_seg =
+    // (8, 1, 8))` = (8-8, 0, 8-8) = (0, 0, 0)). So `world_seg ==
+    // local_seg` post-walkback. We still derive `local_seg` explicitly
     // from `world_seg - origin` using the post-warm origin captured by
-    // [`streaming_edit_pre_warm_driver`].
+    // [`streaming_edit_pre_warm_driver`] — the algorithm is robust to
+    // any residency-origin layout, not just the spawn-zero case.
     let world_seg: [u32; 3] = [
-        chunk_pos[0] / chunks_per_seg, // = 3253 / 16 = 203
+        chunk_pos[0] / chunks_per_seg, // = 128 / 16 = 8
         chunk_pos[1] / chunks_per_seg, // = 18 / 16 = 1
         chunk_pos[2] / chunks_per_seg, // = 128 / 16 = 8
     ];
     let post_warm_origin =
         post_warm_origin().unwrap_or_else(|| IVec3::ZERO);
-    // local_seg = world_seg - origin. Expected post-warm origin =
-    // (203 - 8, 0, 8 - 8) = (195, 0, 0) per
-    // `target_origin_for_camera_seg`; expected local_seg = (8, 1, 8) —
-    // the SAME local-segment the round-2 spawn-pose brush landed in.
+    // local_seg = world_seg - origin. Expected post-warkback origin =
+    // (0, 0, 0); expected local_seg = (8, 1, 8) — the same local-segment
+    // as round-2's spawn-pose brush (and round-3's +50k brush, since the
+    // local-segment is invariant under the centring residency).
     let local_seg_signed: [i32; 3] = [
         world_seg[0] as i32 - post_warm_origin.x,
         world_seg[1] as i32 - post_warm_origin.y,
@@ -1130,14 +1343,15 @@ pub fn assert_streaming_edit() -> Result<String, String> {
         local_seg_signed[2] as u32,
     ];
     let chunk_in_seg: [u32; 3] = [
-        chunk_pos[0] % chunks_per_seg, // = 3253 % 16 = 5
+        chunk_pos[0] % chunks_per_seg, // = 128 % 16 = 0
         chunk_pos[1] % chunks_per_seg, // = 18 % 16 = 2
         chunk_pos[2] % chunks_per_seg, // = 128 % 16 = 0
     ];
     // `pack(local_xyz) = lx + ly * 16 + lz * (16 * 2)` —
     // `WORLD_SIZE_IN_SEGMENTS = (16, 2, 16)`. Mirror of
     // `WindowedSlotMap::pack` (`windowed_slot_map.rs:456-471`).
-    // Expected pack (post-warm): 8 + 1*16 + 8*32 = 280 (same as round 2).
+    // Expected pack (post-walkback at spawn): 8 + 1*16 + 8*32 = 280
+    // (same as round 2/3 — local-segment is invariant).
     let pack = local_seg[0] + local_seg[1] * 16 + local_seg[2] * 32;
     if (pack as usize) >= post_indir.len() {
         return Err(format!(
@@ -1166,7 +1380,7 @@ pub fn assert_streaming_edit() -> Result<String, String> {
     }
     let chunk_in_seg_idx = chunk_in_seg[0]
         + chunk_in_seg[1] * chunks_per_seg
-        + chunk_in_seg[2] * chunks_per_seg * chunks_per_seg; // = 5 + 32 + 0 = 37
+        + chunk_in_seg[2] * chunks_per_seg * chunks_per_seg; // = 0 + 32 + 0 = 32
     let chunk_idx_spatial = slot * crate::CHUNKS_PER_SLOT + chunk_in_seg_idx;
 
     // Block-in-chunk + voxel-in-block from the brush's world voxel.
@@ -1297,37 +1511,37 @@ pub fn assert_streaming_edit() -> Result<String, String> {
 mod tests {
     use super::*;
 
-    /// Smoke test: the brush world voxel coord lands inside the
-    /// post-pre-warm camera segment (203, 1, 8) under default
-    /// sea_level = 256. The pre-warm teleports the camera
-    /// `+STREAMING_EDIT_PRE_WARM_OFFSET_VOXELS = 50_000` along +X from
-    /// spawn `(2048, 288, 2048)`, so the camera segment becomes
-    /// (52048/256, 288/256, 2048/256) = (203, 1, 8).
+    /// Smoke test: the brush world voxel coord is at the streaming
+    /// preset's spawn pose (2048, 288, 2048) under default
+    /// sea_level = 256. Round-4 walkback returns the camera to spawn —
+    /// brush coord is at spawn (no `+50_000` offset). Critical: all
+    /// chunk_pos components ≤ 2047 → no `pack_chunk_pos` 11-bit overflow.
     #[test]
-    fn brush_world_voxel_lands_in_post_pre_warm_camera_segment() {
+    fn brush_world_voxel_at_spawn_pose_for_walkback() {
         let centre = streaming_edit_brush_world_voxel(256.0);
-        // Expected x = 2048 + 50_000 = 52048; y = 288; z = 2048.
-        assert!((centre.x - 52048.0).abs() < 0.01);
+        // Expected x = 2048; y = 288; z = 2048.
+        assert!((centre.x - 2048.0).abs() < 0.01);
         assert!((centre.y - 288.0).abs() < 0.01);
         assert!((centre.z - 2048.0).abs() < 0.01);
         let chunk = brush_world_chunk_pos(centre);
-        // chunk_pos = (52048/16, 288/16, 2048/16) = (3253, 18, 128).
-        assert_eq!(chunk, [3253, 18, 128]);
-        // world_seg = (3253/16, 18/16, 128/16) = (203, 1, 8).
+        // chunk_pos = (2048/16, 288/16, 2048/16) = (128, 18, 128).
+        assert_eq!(chunk, [128, 18, 128]);
+        // Critical: all chunk_pos components ≤ 2047 — no `pack_chunk_pos`
+        // 11-bit overflow (the round-3 failure mode at chunk_x = 3253).
+        assert!(chunk[0] <= 2047, "chunk_x must fit in pack_chunk_pos's 11-bit field");
+        assert!(chunk[1] <= 1023, "chunk_y must fit in pack_chunk_pos's 10-bit field");
+        // world_seg = (128/16, 18/16, 128/16) = (8, 1, 8).
         let world_seg = [chunk[0] / 16, chunk[1] / 16, chunk[2] / 16];
-        assert_eq!(world_seg, [203, 1, 8]);
+        assert_eq!(world_seg, [8, 1, 8]);
     }
 
     /// Smoke test: the pack formula matches the WGSL preset constant
     /// `lx + ly * 16 + lz * 32` for `WORLD_SIZE_IN_SEGMENTS = (16, 2, 16)`.
-    /// Post-pre-warm the residency origin centres on the camera segment
-    /// (per `target_origin_for_camera_seg`); for camera segment
-    /// (203, 1, 8) the origin is (203-8, 0, 8-8) = (195, 0, 0); the
-    /// local-segment of the brush is (203-195, 1-0, 8-0) = (8, 1, 8) —
-    /// the SAME local-segment as the round-2 spawn-pose brush, so the
-    /// pack is invariant under the pre-warm teleport.
+    /// Round-4 walkback returns the camera to spawn → residency origin =
+    /// (0, 0, 0) (per `target_origin_for_camera_seg(cam_seg=(8,1,8))`).
+    /// `local_seg = world_seg - origin = (8, 1, 8)`.
     #[test]
-    fn pack_formula_matches_streaming_preset_post_pre_warm() {
+    fn pack_formula_matches_streaming_preset_post_walkback() {
         // local_seg (8, 1, 8) → pack = 8 + 16 + 256 = 280.
         let local_seg = [8u32, 1, 8];
         let pack = local_seg[0] + local_seg[1] * 16 + local_seg[2] * 32;
@@ -1337,7 +1551,8 @@ mod tests {
     }
 
     /// Smoke test: `reset_edit_snapshot_latches` clears every latch
-    /// (snapshot latches AND the round-3 pre-warm latches).
+    /// (snapshot latches AND the round-4 walkback + birdseye pre-warm
+    /// latches).
     #[test]
     fn reset_clears_every_latch() {
         PRE_SNAPSHOT_REQUESTED.store(true, Ordering::SeqCst);
@@ -1348,6 +1563,10 @@ mod tests {
         PRE_WARM_WALK_PROMOTED.store(true, Ordering::SeqCst);
         PRE_WARM_TELEPORTED.store(true, Ordering::SeqCst);
         PRE_WARM_SETTLE_STABLE.store(42, Ordering::SeqCst);
+        PRE_WARM_WALKBACK_TELEPORTED.store(true, Ordering::SeqCst);
+        PRE_WARM_WALKBACK_SETTLE_STABLE.store(7, Ordering::SeqCst);
+        PRE_WARM_BIRDSEYE_POSED.store(true, Ordering::SeqCst);
+        PRE_WARM_BIRDSEYE_SETTLE_STABLE.store(3, Ordering::SeqCst);
         PRE_WARM_TICKS.store(99, Ordering::SeqCst);
         PRE_WARM_DONE.store(true, Ordering::SeqCst);
         POST_WARM_ORIGIN_X.store(195, Ordering::SeqCst);
@@ -1365,6 +1584,10 @@ mod tests {
         assert!(!PRE_WARM_WALK_PROMOTED.load(Ordering::SeqCst));
         assert!(!PRE_WARM_TELEPORTED.load(Ordering::SeqCst));
         assert_eq!(PRE_WARM_SETTLE_STABLE.load(Ordering::SeqCst), 0);
+        assert!(!PRE_WARM_WALKBACK_TELEPORTED.load(Ordering::SeqCst));
+        assert_eq!(PRE_WARM_WALKBACK_SETTLE_STABLE.load(Ordering::SeqCst), 0);
+        assert!(!PRE_WARM_BIRDSEYE_POSED.load(Ordering::SeqCst));
+        assert_eq!(PRE_WARM_BIRDSEYE_SETTLE_STABLE.load(Ordering::SeqCst), 0);
         assert_eq!(PRE_WARM_TICKS.load(Ordering::SeqCst), 0);
         assert!(!PRE_WARM_DONE.load(Ordering::SeqCst));
         assert_eq!(POST_WARM_ORIGIN_X.load(Ordering::SeqCst), i32::MIN);

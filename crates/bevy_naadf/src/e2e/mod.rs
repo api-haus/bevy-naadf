@@ -368,18 +368,36 @@ pub fn add_e2e_systems(app: &mut App) {
                     .after(streaming_window::pin_streaming_window_camera),
                 streaming_edit::apply_brush_and_request_post_snapshot
                     .after(streaming_window::pin_streaming_window_camera),
-                // streaming-edit-w2 round 3 — pre-warm teleport driver.
-                // Runs `.after(streaming_window::pin_streaming_window_camera)`
-                // so its writes to `CameraAbsolutePosition` land AFTER the
-                // pin's Transform write (and are then folded by
+                // streaming-edit-w2 round 4 — walkback + birdseye
+                // pre-warm driver. Runs `.after(streaming_window::
+                // pin_streaming_window_camera)` so its writes to
+                // `CameraAbsolutePosition` land AFTER the pin's
+                // Transform write (and are then folded by
                 // `track_and_pin_camera` which runs `.after(pin_streaming_
-                // window_camera)`). Stages A-E within the system itself
-                // drive the +50_000-voxel pre-warm cycle that precedes
-                // the pre-brush capture (see docstring on the system).
-                // Inactive on non-streaming-edit gates.
+                // window_camera)`). Stages A-I within the system itself
+                // drive the +50k/-50k walkback + birdseye pose cycle
+                // that precedes the pre-brush capture (see docstring on
+                // the system). Inactive on non-streaming-edit gates.
                 streaming_edit::streaming_edit_pre_warm_driver
                     .after(streaming_window::pin_streaming_window_camera),
             )
+                .before(crate::camera::sync_position_split),
+        )
+        // streaming-edit-w2 round 4 — birdseye rotation pin. Sets the
+        // camera's `Transform.rotation` to look DOWN at the brush coord
+        // once the walkback driver reaches Stage H (birdseye pose).
+        // Translation is owned by `track_and_pin_camera` (re-pinned from
+        // `CameraAbsolutePosition` which the walkback driver writes at
+        // Stage H); we only touch rotation here so the spawn-pose
+        // rotation doesn't persist into the post-Stage-H captures.
+        // Mirrors `farlands_walkback::pin_farlands_camera`'s rotation-only
+        // pin pattern (`.after(track_and_pin_camera)`). Inactive on
+        // non-streaming-edit gates AND inactive until
+        // `PRE_WARM_BIRDSEYE_POSED == true`.
+        .add_systems(
+            Update,
+            streaming_edit::pin_streaming_edit_birdseye
+                .after(crate::streaming::track_and_pin_camera)
                 .before(crate::camera::sync_position_split),
         )
         // farlands-precision Phase 08 — farlands-walkback gate. Capture-only
