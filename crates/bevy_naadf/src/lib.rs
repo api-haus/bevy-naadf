@@ -539,6 +539,23 @@ pub struct AppArgs {
     /// change-pointers that the post-R26 renderer doesn't read on
     /// streaming presets. See `crate::e2e::streaming_edit`.
     pub streaming_edit_mode: bool,
+    /// streaming-edit-mousepaint orchestration Phase 1
+    /// (`docs/orchestrate/streaming-edit-mousepaint/`) — runs the
+    /// `--gate streaming-mouse-pick` e2e gate. Layered on top of
+    /// `streaming_window_mode = true` so the spawn-pose camera pin +
+    /// walkback pre-warm fire (inherits the streaming-edit gate's
+    /// `apply_streaming_edit_defaults` setup MINUS the brush-trigger).
+    /// After warmup completes, the gate's Update system drives a
+    /// synthetic-cursor mouse-pick through
+    /// `editor::pick_and_dispatch_brush` at the framebuffer centre,
+    /// then asserts (a) `ray_traversal` returned `Some` and (b) the
+    /// pre/post framebuffer mean-pixel-delta exceeds a floor. PRE-FIX
+    /// the gate MUST FAIL on both (`ray_traversal` returns None on
+    /// streaming because the CPU mirror is empty); POST-FIX it MUST
+    /// PASS. See `crate::e2e::streaming_mouse_pick`. Mutually exclusive
+    /// with `streaming_edit_mode` (both gates use the same brush
+    /// dispatcher slot at `OasisApplyEdit`).
+    pub streaming_mouse_pick_mode: bool,
     /// taa-hash-world-identity Phase O
     /// (`docs/orchestrate/taa-hash-world-identity/02-design.md` § "Design — new
     /// e2e gate streaming-taa-shift-noise") — runs the
@@ -641,6 +658,7 @@ impl Default for AppArgs {
             streaming_aadf_parity_mode: false,
             streaming_cold_start_mode: false,
             streaming_edit_mode: false,
+            streaming_mouse_pick_mode: false,
             streaming_taa_shift_noise_mode: false,
             streaming_framebuffer_static_phase: false,
             streaming_framebuffer_streaming_phase: false,

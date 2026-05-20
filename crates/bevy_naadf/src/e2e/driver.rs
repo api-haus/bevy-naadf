@@ -550,6 +550,16 @@ pub fn e2e_driver(
     let streaming_edit_mode = app_args
         .as_deref()
         .is_some_and(|a| a.streaming_edit_mode);
+    // streaming-edit-mousepaint orchestration Phase 1
+    // (`docs/orchestrate/streaming-edit-mousepaint/`) — mouse-pick gate.
+    // Routes into the OasisWarmup state machine via streaming_edit's
+    // walkback pre-warm. The Apply phase skips the streaming-edit gate's
+    // direct brush call; the actual brush is fired by the gate's own
+    // `apply_mouse_pick_and_capture_result` Update system (which
+    // observes OasisApplyEdit on this same tick).
+    let streaming_mouse_pick_mode = app_args
+        .as_deref()
+        .is_some_and(|a| a.streaming_mouse_pick_mode);
     // taa-hash-world-identity Phase O — layered on streaming_window_mode;
     // routed in here so the driver enters the OasisWarmup state machine and
     // (critically) so the streaming-window walk fires (which is what triggers
@@ -560,6 +570,7 @@ pub fn e2e_driver(
     if (oasis_mode || vox_gpu_construction_mode || streaming_window_mode
         || noise_static_mode || streaming_cold_start_mode
         || streaming_edit_mode
+        || streaming_mouse_pick_mode
         || streaming_taa_shift_noise_mode)
         && state.phase == E2ePhase::Warmup
         && state.phase_ticks == 0
@@ -1103,6 +1114,22 @@ pub fn e2e_driver(
                     // observes OasisApplyEdit on this same tick; the
                     // driver just transitions the phase here.
                     let _ = &mut wd;
+                } else if streaming_mouse_pick_mode {
+                    // streaming-edit-mousepaint orchestration Phase 1
+                    // (`docs/orchestrate/streaming-edit-mousepaint/`) —
+                    // mouse-pick gate. Must check BEFORE
+                    // `streaming_window_mode` for the same reason as
+                    // `streaming_edit_mode`: the gate's defaults overlay
+                    // keeps `streaming_window_mode = true` (so the
+                    // spawn-pose camera pin still fires). Same "no
+                    // walk; static camera" semantics as the streaming-
+                    // edit branch above — both captures observe the
+                    // same scene framing. The actual mouse-pick is
+                    // fired by the gate's own
+                    // `apply_mouse_pick_and_capture_result` Update
+                    // system (`streaming_mouse_pick.rs`) which observes
+                    // OasisApplyEdit on this same tick.
+                    let _ = &mut wd;
                 } else if streaming_window_mode {
                     // streaming-world Phase 2 — instead of applying a brush
                     // edit (the procedural world doesn't have anything to
@@ -1295,6 +1322,26 @@ pub fn e2e_driver(
                                      content-decode assertion runs post-App."
                                 );
                             })
+                    } else if streaming_mouse_pick_mode {
+                        // streaming-edit-mousepaint orchestration Phase 1
+                        // (`docs/orchestrate/streaming-edit-mousepaint/`) —
+                        // mouse-pick gate. Same in-App deferred pattern as
+                        // `streaming_edit_mode`: at OasisAssert we no-op
+                        // Ok so the App exits Success and hands control to
+                        // the post-App `assert_streaming_mouse_pick` (in
+                        // `bin/e2e_render.rs`'s `Some(Gate::StreamingMousePick)`
+                        // arm). The diagnostic PNGs (saved by the gate's
+                        // Update system) land for user verification
+                        // regardless of the post-App PASS/FAIL.
+                        let _ = (&a, &b);
+                        Ok(())
+                            .map(|()| {
+                                println!(
+                                    "e2e_render --streaming-mouse-pick: in-App assertion deferred — \
+                                     pre/post framebuffer captures saved; analytical + framebuffer \
+                                     assertions run post-App."
+                                );
+                            })
                     } else if streaming_window_mode {
                         // streaming-world Phase 2 — compute the residency-
                         // origin shift in X (Pose A snapshot vs current).
@@ -1385,6 +1432,21 @@ pub fn e2e_driver(
                              (no camera walk); pre/post framebuffer + GPU \
                              snapshots captured; content-decode assertion \
                              runs next.",
+                            super::oasis_edit_visual::OASIS_WARMUP_FRAMES,
+                            super::oasis_edit_visual::OASIS_POST_EDIT_WAIT_FRAMES,
+                        );
+                    } else if streaming_mouse_pick_mode {
+                        // streaming-edit-mousepaint Phase 1 — in-App
+                        // assertion is a no-op (real analytical + framebuffer
+                        // assertions run post-App in `bin/e2e_render.rs`'s
+                        // `Some(Gate::StreamingMousePick)` arm). Same Success-
+                        // exit shape as streaming_edit_mode.
+                        println!(
+                            "e2e_render: streaming-mouse-pick in-App phase complete — \
+                             {} warmup + {} post-pick wait frames at SPAWN POSE \
+                             (no camera walk); pre/post framebuffer captures + \
+                             mouse-pick result stashed; analytical + framebuffer \
+                             assertions run next.",
                             super::oasis_edit_visual::OASIS_WARMUP_FRAMES,
                             super::oasis_edit_visual::OASIS_POST_EDIT_WAIT_FRAMES,
                         );

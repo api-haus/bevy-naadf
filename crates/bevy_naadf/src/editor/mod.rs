@@ -116,6 +116,197 @@ impl EditorState {
     }
 }
 
+/// Outcome of a single [`pick_and_dispatch_brush`] invocation — extracted
+/// from `apply_edit_tool`'s body for callability from e2e gates that drive
+/// a synthetic cursor + click without the editor system installed.
+///
+/// `streaming-edit-mousepaint` orchestration Phase 1 — added as part of the
+/// pure-function refactor permitted by the brief; production behaviour
+/// unchanged.
+#[derive(Debug, Clone, Default)]
+pub struct EditDispatchResult {
+    /// The `ray_traversal` result for this frame's cursor pose. `None`
+    /// means the ray missed all terrain (or the streaming-mouse-pick bug
+    /// is firing). Production callers cache this in `state.last_hover_hit`.
+    pub hover_hit: Option<RayHit>,
+    /// `true` iff a brush was actually dispatched this call. Distinct from
+    /// `hover_hit.is_some()` — a hit may not produce a brush dispatch if
+    /// the LMB wasn't pressed, the panel owns the click, or one of the
+    /// continuous/erase early-outs fires.
+    pub brush_fired: bool,
+    /// World-space brush position at dispatch (snapped on first press,
+    /// lerped thereafter). `None` if no brush fired this call.
+    pub brush_world_pos: Option<Vec3>,
+}
+
+/// Pure-function helper — does the ray-pick + brush dispatch given the
+/// editor's mutable state, the camera, and a cursor position. Extracted
+/// from [`apply_edit_tool`]'s body for callability from e2e gates that
+/// need to drive a synthetic cursor + click WITHOUT the production
+/// `apply_edit_tool` Update system being installed.
+///
+/// The behaviour is **identical** to the body of [`apply_edit_tool`]
+/// from the `let Some(ray) = ...` line through the brush dispatch — this
+/// extraction is strictly a no-behaviour-change refactor (`streaming-edit-
+/// mousepaint` orchestration Phase 1).
+///
+/// Inputs:
+/// - `world_data`, `state`, `residency`: same SystemParam shape as
+///   `apply_edit_tool` (`&mut` for mutation, `Option<&Residency>` for the
+///   streaming/non-streaming branch).
+/// - `camera`, `cam_gxf`: the Camera3d entity's components.
+/// - `cursor_pos`: viewport-space cursor coord in logical pixels (same
+///   value as `Window::cursor_position()` returns).
+/// - `lmb_pressed`, `lmb_just_pressed`: the two input states the
+///   production system reads from `Res<ButtonInput<MouseButton>>`.
+/// - `time_delta_secs`: `Time::delta_secs()` from the production system;
+///   used by the `EditingToolPaint.cs:34-40` lerp formula.
+///
+/// Returns an [`EditDispatchResult`] capturing what happened this call.
+/// The production system uses only the `hover_hit` (mirrored into
+/// `state.last_hover_hit` already by this function); the e2e gates read
+/// `brush_fired` + `brush_world_pos` for their analytical assertions.
+#[allow(clippy::too_many_arguments)]
+pub fn pick_and_dispatch_brush(
+    world_data: &mut WorldData,
+    state: &mut EditorState,
+    camera: &Camera,
+    cam_gxf: &GlobalTransform,
+    cursor_pos: Vec2,
+    residency: Option<&crate::streaming::Residency>,
+    lmb_pressed: bool,
+    lmb_just_pressed: bool,
+    time_delta_secs: f32,
+) -> EditDispatchResult {
+    // (Pre-call: hover-hit refresh fed by the cursor pose. Production
+    // path's `state.last_hover_hit = None` on cursor-off-screen is
+    // handled by the caller skipping this call.)
+    let Some(ray) = ray::screen_to_ray(camera, cam_gxf, cursor_pos) else {
+        return EditDispatchResult::default();
+    };
+    state.last_hover_hit =
+        world_data.ray_traversal(ray.origin, ray.dir, residency);
+
+    // LMB handling.
+    if !lmb_pressed {
+        state.stroke_just_started = false;
+        return EditDispatchResult {
+            hover_hit: state.last_hover_hit.clone(),
+            brush_fired: false,
+            brush_world_pos: None,
+        };
+    }
+    let Some(hit) = state.last_hover_hit.clone() else {
+        return EditDispatchResult {
+            hover_hit: None,
+            brush_fired: false,
+            brush_world_pos: None,
+        };
+    };
+
+    // Snap-on-first-press; lerp on continued press
+    // (`EditingToolPaint.cs:34-40` / `Cube.cs:42-48` / `Sphere.cs:42-48`).
+    //
+    // **Bug 2/3 fix** (`03b-followup-editor-bugs-234.md`): C# `gameTime`
+    // arrives in **milliseconds** via `gameTime.ElapsedGameTime.Total-
+    // Milliseconds` (`App.cs:111`). The lerp formula's `0.15` constant
+    // assumes ms-input. The port was passing `time.delta_secs()` (seconds),
+    // making the lerp ~1000× too small — `state.pos` was effectively anchored
+    // at the LMB-down snap so the brush kept stamping at the same place even
+    // while the cursor moved (Bug 2: holding+dragging doesn't paint
+    // continuously). And because Paint, Cube, and Sphere all shared the
+    // anchored `pos`, the `is_continuous` toggle could not affect what the
+    // user observed (Bug 3: `is_continuous` did nothing). Multiplying
+    // `delta_secs() × 1000` restores C# parity; both bugs disappear together.
+    if lmb_just_pressed {
+        state.stroke_just_started = true;
+        state.pos = hit.world_pos;
+    } else {
+        let dt_ms = time_delta_secs * 1000.0;
+        let radius = state.radius.max(f32::EPSILON);
+        let lerp_value = (1.0 - 1.0 / (1.0 + dt_ms * 0.15 / radius)).min(1.0);
+        state.pos = hit.world_pos * lerp_value + state.pos * (1.0 - lerp_value);
+    }
+
+    // is_continuous gate (Cube + Sphere only; Paint is always continuous).
+    // C# EditingToolCube.cs:50-51 / EditingToolSphere.cs:50-51:
+    //   if (!isContinuous && OldLeft == Pressed) return;
+    if matches!(state.tool, EditTool::Cube | EditTool::Sphere)
+        && !state.is_continuous
+        && !state.stroke_just_started
+    {
+        return EditDispatchResult {
+            hover_hit: Some(hit),
+            brush_fired: false,
+            brush_world_pos: None,
+        };
+    }
+
+    // is_erase + selected_type sanity (`Cube.cs:30-31` / `Sphere.cs:30-31`).
+    if !state.is_erase
+        && matches!(state.tool, EditTool::Cube | EditTool::Sphere)
+        && state.selected_type == VoxelTypeId::EMPTY
+    {
+        return EditDispatchResult {
+            hover_hit: Some(hit),
+            brush_fired: false,
+            brush_world_pos: None,
+        };
+    }
+
+    // Dispatch.
+    let pos = state.pos;
+    let radius = state.radius;
+    let ty = state.selected_type;
+    let is_erase = state.is_erase;
+
+    // Reproduction log — every click that fires the brush emits a single line
+    // with the camera transform + brush params, sufficient to re-stage the
+    // exact edit in an e2e gate. Prefix `EDIT_REPRO` so it's grep-able from
+    // the binary's stdout. `info!` level — visible by default in release.
+    let cam_pos = cam_gxf.translation();
+    let cam_quat = cam_gxf.rotation();
+    let hit_world = hit.world_pos;
+    let hit_voxel = hit.voxel_pos;
+    let hit_normal = hit.normal;
+    info!(
+        target: "edit_repro",
+        "EDIT_REPRO cam_pos=({:.6},{:.6},{:.6}) cam_quat=({:.6},{:.6},{:.6},{:.6}) \
+         tool={:?} radius={:.6} pos=({:.6},{:.6},{:.6}) ty={} is_erase={} \
+         hit_world=({:.6},{:.6},{:.6}) hit_voxel=({},{},{}) hit_normal=({:.3},{:.3},{:.3}) \
+         just_pressed={}",
+        cam_pos.x, cam_pos.y, cam_pos.z,
+        cam_quat.x, cam_quat.y, cam_quat.z, cam_quat.w,
+        state.tool, radius, pos.x, pos.y, pos.z, ty.raw(), is_erase,
+        hit_world.x, hit_world.y, hit_world.z,
+        hit_voxel.x, hit_voxel.y, hit_voxel.z,
+        hit_normal.x, hit_normal.y, hit_normal.z,
+        lmb_just_pressed,
+    );
+
+    match state.tool {
+        EditTool::Paint => {
+            tools::paint_brush(world_data, pos, radius, ty, residency)
+        }
+        EditTool::Cube => {
+            tools::cube_brush(world_data, pos, radius, ty, is_erase, residency)
+        }
+        EditTool::Sphere => {
+            tools::sphere_brush(world_data, pos, radius, ty, is_erase, residency)
+        }
+    }
+
+    // Clear "first frame" AFTER the brush ran — guarantees a non-continuous
+    // brush fires exactly once per LMB-down.
+    state.stroke_just_started = false;
+
+    EditDispatchResult {
+        hover_hit: Some(hit),
+        brush_fired: true,
+        brush_world_pos: Some(pos),
+    }
+}
+
 /// `Update` system — the editor's per-frame entry point.
 ///
 /// Flow (`02b-design-editor.md` § apply_edit_tool):
@@ -131,6 +322,10 @@ impl EditorState {
 /// 8. Dispatch to the selected brush.
 /// 9. Clear `stroke_just_started` (so a non-continuous brush fires once per
 ///    stroke).
+///
+/// Steps 3-8 are extracted into [`pick_and_dispatch_brush`] for callability
+/// from e2e gates that drive a synthetic cursor + click (`streaming-edit-
+/// mousepaint` orchestration Phase 1).
 #[allow(clippy::too_many_arguments)]
 pub fn apply_edit_tool(
     keys: Res<ButtonInput<KeyCode>>,
@@ -177,110 +372,20 @@ pub fn apply_edit_tool(
     let Ok((camera, cam_gxf)) = camera.single() else {
         return;
     };
-    let Some(ray) = ray::screen_to_ray(camera, cam_gxf, cursor_pos) else {
-        return;
-    };
-    state.last_hover_hit =
-        world_data.ray_traversal(ray.origin, ray.dir, residency.as_deref());
 
-    // LMB handling.
-    if !mouse.pressed(MouseButton::Left) {
-        state.stroke_just_started = false;
-        return;
-    }
-    let Some(hit) = state.last_hover_hit.clone() else {
-        return;
-    };
-
-    // Snap-on-first-press; lerp on continued press
-    // (`EditingToolPaint.cs:34-40` / `Cube.cs:42-48` / `Sphere.cs:42-48`).
-    //
-    // **Bug 2/3 fix** (`03b-followup-editor-bugs-234.md`): C# `gameTime`
-    // arrives in **milliseconds** via `gameTime.ElapsedGameTime.Total-
-    // Milliseconds` (`App.cs:111`). The lerp formula's `0.15` constant
-    // assumes ms-input. The port was passing `time.delta_secs()` (seconds),
-    // making the lerp ~1000× too small — `state.pos` was effectively anchored
-    // at the LMB-down snap so the brush kept stamping at the same place even
-    // while the cursor moved (Bug 2: holding+dragging doesn't paint
-    // continuously). And because Paint, Cube, and Sphere all shared the
-    // anchored `pos`, the `is_continuous` toggle could not affect what the
-    // user observed (Bug 3: `is_continuous` did nothing). Multiplying
-    // `delta_secs() × 1000` restores C# parity; both bugs disappear together.
-    let just_pressed = mouse.just_pressed(MouseButton::Left);
-    if just_pressed {
-        state.stroke_just_started = true;
-        state.pos = hit.world_pos;
-    } else {
-        let dt_ms = time.delta_secs() * 1000.0;
-        let radius = state.radius.max(f32::EPSILON);
-        let lerp_value = (1.0 - 1.0 / (1.0 + dt_ms * 0.15 / radius)).min(1.0);
-        state.pos = hit.world_pos * lerp_value + state.pos * (1.0 - lerp_value);
-    }
-
-    // is_continuous gate (Cube + Sphere only; Paint is always continuous).
-    // C# EditingToolCube.cs:50-51 / EditingToolSphere.cs:50-51:
-    //   if (!isContinuous && OldLeft == Pressed) return;
-    if matches!(state.tool, EditTool::Cube | EditTool::Sphere)
-        && !state.is_continuous
-        && !state.stroke_just_started
-    {
-        return;
-    }
-
-    // is_erase + selected_type sanity (`Cube.cs:30-31` / `Sphere.cs:30-31`).
-    if !state.is_erase
-        && matches!(state.tool, EditTool::Cube | EditTool::Sphere)
-        && state.selected_type == VoxelTypeId::EMPTY
-    {
-        return;
-    }
-
-    // Dispatch.
-    let pos = state.pos;
-    let radius = state.radius;
-    let ty = state.selected_type;
-    let is_erase = state.is_erase;
-
-    // Reproduction log — every click that fires the brush emits a single line
-    // with the camera transform + brush params, sufficient to re-stage the
-    // exact edit in an e2e gate. Prefix `EDIT_REPRO` so it's grep-able from
-    // the binary's stdout. `info!` level — visible by default in release.
-    let cam_pos = cam_gxf.translation();
-    let cam_quat = cam_gxf.rotation();
-    let hit_world = hit.world_pos;
-    let hit_voxel = hit.voxel_pos;
-    let hit_normal = hit.normal;
-    info!(
-        target: "edit_repro",
-        "EDIT_REPRO cam_pos=({:.6},{:.6},{:.6}) cam_quat=({:.6},{:.6},{:.6},{:.6}) \
-         tool={:?} radius={:.6} pos=({:.6},{:.6},{:.6}) ty={} is_erase={} \
-         hit_world=({:.6},{:.6},{:.6}) hit_voxel=({},{},{}) hit_normal=({:.3},{:.3},{:.3}) \
-         just_pressed={}",
-        cam_pos.x, cam_pos.y, cam_pos.z,
-        cam_quat.x, cam_quat.y, cam_quat.z, cam_quat.w,
-        state.tool, radius, pos.x, pos.y, pos.z, ty.raw(), is_erase,
-        hit_world.x, hit_world.y, hit_world.z,
-        hit_voxel.x, hit_voxel.y, hit_voxel.z,
-        hit_normal.x, hit_normal.y, hit_normal.z,
-        just_pressed,
+    let lmb_pressed = mouse.pressed(MouseButton::Left);
+    let lmb_just_pressed = mouse.just_pressed(MouseButton::Left);
+    let _ = pick_and_dispatch_brush(
+        &mut world_data,
+        &mut state,
+        camera,
+        cam_gxf,
+        cursor_pos,
+        residency.as_deref(),
+        lmb_pressed,
+        lmb_just_pressed,
+        time.delta_secs(),
     );
-
-    let residency_ref = residency.as_deref();
-    match state.tool {
-        EditTool::Paint => {
-            tools::paint_brush(&mut world_data, pos, radius, ty, residency_ref)
-        }
-        EditTool::Cube => {
-            tools::cube_brush(&mut world_data, pos, radius, ty, is_erase, residency_ref)
-        }
-        EditTool::Sphere => {
-            tools::sphere_brush(&mut world_data, pos, radius, ty, is_erase, residency_ref)
-        }
-    }
-
-    // Clear "first frame" AFTER the brush ran — guarantees a non-continuous
-    // brush fires exactly once per LMB-down.
-    state.stroke_just_started = false;
 }
 
 #[cfg(test)]

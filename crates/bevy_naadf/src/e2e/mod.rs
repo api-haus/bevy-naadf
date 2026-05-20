@@ -35,6 +35,7 @@ pub mod streaming_aadf_parity;
 pub mod streaming_cold_start;
 pub mod streaming_edit;
 pub mod streaming_framebuffer_diff;
+pub mod streaming_mouse_pick;
 pub mod streaming_taa_shift_noise;
 pub mod vox_e2e;
 pub mod streaming_window;
@@ -398,6 +399,25 @@ pub fn add_e2e_systems(app: &mut App) {
             Update,
             streaming_edit::pin_streaming_edit_birdseye
                 .after(crate::streaming::track_and_pin_camera)
+                .before(crate::camera::sync_position_split),
+        )
+        // streaming-edit-mousepaint orchestration Phase 1
+        // (`docs/orchestrate/streaming-edit-mousepaint/`) — synthetic-cursor
+        // mouse-pick gate. Reuses the streaming-edit walkback + birdseye
+        // pre-warm (inherited via `apply_streaming_mouse_pick_defaults`'s
+        // call to `apply_streaming_edit_defaults`), but at OasisApplyEdit
+        // drives the mouse-pick through the extracted
+        // `editor::pick_and_dispatch_brush` helper INSTEAD OF
+        // `streaming-edit`'s direct `cube_brush` call. Inactive on
+        // non-streaming-mouse-pick gates (early-returns on the mode flag).
+        // Runs `.after(streaming_window::pin_streaming_window_camera)` so
+        // the same camera-walk tick state is observed (mirror of
+        // `streaming_edit::apply_brush_and_request_post_snapshot`'s
+        // ordering).
+        .add_systems(
+            Update,
+            streaming_mouse_pick::apply_mouse_pick_and_capture_result
+                .after(streaming_window::pin_streaming_window_camera)
                 .before(crate::camera::sync_position_split),
         )
         // farlands-precision Phase 08 — farlands-walkback gate. Capture-only

@@ -293,6 +293,9 @@ fn apply_gate_defaults(args: &mut AppArgs, gate: Gate) {
         Gate::StreamingEdit => {
             crate::e2e::streaming_edit::apply_streaming_edit_defaults(args);
         }
+        Gate::StreamingMousePick => {
+            crate::e2e::streaming_mouse_pick::apply_streaming_mouse_pick_defaults(args);
+        }
         Gate::StreamingTaaShiftNoise => {
             crate::e2e::streaming_taa_shift_noise::apply_streaming_taa_shift_noise_defaults(args);
         }
@@ -433,6 +436,20 @@ pub enum Gate {
     /// streaming. The assertion is content-decode (analytical), not
     /// pixel-diff.
     StreamingEdit,
+    /// streaming-edit-mousepaint orchestration Phase 1
+    /// (`docs/orchestrate/streaming-edit-mousepaint/`) — content-decode
+    /// + framebuffer-delta mouse-pick gate. Boots the streaming preset,
+    /// warms up + walkbacks like `streaming-edit`, then drives a
+    /// synthetic-cursor click at the framebuffer centre through the
+    /// extracted `editor::pick_and_dispatch_brush` helper. Asserts (1)
+    /// `ray_traversal` returned `Some` (the load-bearing analytical
+    /// invariant — pre-fix the streaming CPU mirror's emptiness makes
+    /// this return `None` on every pick over unedited terrain) AND (2)
+    /// the post-brush framebuffer mean-pixel-delta over the central
+    /// 30% rect exceeds a floor. The first failure mode (no ray hit)
+    /// is the load-bearing regression class; the second (brush didn't
+    /// land in framebuffer) backstops the GPU-dispatch leg.
+    StreamingMousePick,
     /// taa-hash-world-identity Phase O
     /// (`docs/orchestrate/taa-hash-world-identity/02-design.md` § "Design —
     /// new e2e gate streaming-taa-shift-noise") — captures the post-origin-
@@ -525,6 +542,7 @@ impl Gate {
             Gate::StreamingAadfParity => "streaming-aadf-parity",
             Gate::StreamingColdStart => "streaming-cold-start",
             Gate::StreamingEdit => "streaming-edit",
+            Gate::StreamingMousePick => "streaming-mouse-pick",
             Gate::StreamingTaaShiftNoise => "streaming-taa-shift-noise",
             Gate::StreamingFramebufferDiff => "streaming-framebuffer-diff",
             Gate::StreamingFramebufferStatic => "streaming-framebuffer-static",

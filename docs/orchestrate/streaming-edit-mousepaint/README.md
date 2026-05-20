@@ -39,9 +39,9 @@ This orchestration fixes **mouse-pick / click-registers**. The W2 impl-fix's ope
 - [x] Step 3 — Method presentation
 - [x] Step 4 — Architectural Q&A
 - [x] Step 5 — Shared-context files (`01-context.md`, `02-debug.md`)
-- [ ] Step 6 — Checkpoint commit (Phase 1)
-- [ ] Step 6 — Phase 1 dispatch (investigate + design + implement gate only)
-- [ ] Hard gate — user visual verification of pre-fix captures
+- [x] Step 6 — Checkpoint commit (Phase 1) — `8acad1a`
+- [x] Step 6 — Phase 1 dispatch (investigate + design + implement gate only) — direction D picked; `--gate streaming-mouse-pick` deterministically catches the bug; pre-fix captures at `target/e2e-screenshots/streaming-mouse-pick/`
+- [ ] **Hard gate (now) — user visual verification of pre-fix captures**
 - [ ] Step 6 — Checkpoint commit (Phase 2)
 - [ ] Step 6 — Phase 2 dispatch (implement fix + post-fix gate run)
 - [ ] Hard gate — user visual verification of fix (live binary)

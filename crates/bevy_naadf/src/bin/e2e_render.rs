@@ -203,6 +203,21 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some(Gate::StreamingMousePick) => {
+            // streaming-edit-mousepaint orchestration Phase 1
+            // (`docs/orchestrate/streaming-edit-mousepaint/`) —
+            // synthetic-cursor mouse-pick gate. Pre-fix MUST FAIL on the
+            // analytical clause (ray_traversal returns None on streaming)
+            // AND on the framebuffer clause (brush no-op'd, frame
+            // unchanged). Post-fix MUST PASS both clauses.
+            match bevy_naadf::e2e::streaming_mouse_pick::assert_streaming_mouse_pick() {
+                Ok(report) => eprintln!("streaming-mouse-pick gate PASS: {report}"),
+                Err(msg) => {
+                    eprintln!("streaming-mouse-pick gate FAILED: {msg}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
         _ => {}
     }
 
