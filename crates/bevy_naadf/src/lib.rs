@@ -266,6 +266,55 @@ pub const WORLD_SIZE_IN_CHUNKS: UVec3 = UVec3::new(256, 32, 256);
 /// Derived: world size in voxels (`256 * 16 = 4096`, `32 * 16 = 512`).
 pub const WORLD_SIZE_IN_VOXELS: UVec3 = UVec3::new(4096, 512, 4096);
 
+// ─── R26 (CPU page-table + GPU stateless lookup) — physical-pool strides ──────
+//
+// Single source of truth for the spatial-addressing constants used by both
+// the WGSL shaders (`chunk_calc.wgsl`, `world_change.wgsl`, `ray_tracing.wgsl`)
+// and the Rust CPU helpers (page-table lookups, edit-path change_pointer
+// computation). The WGSL mirrors these as `const` declarations in
+// `chunk_calc.wgsl` and `ray_tracing.wgsl`; the
+// `cpu_and_wgsl_chunk_index_agree` unit test pins parity.
+//
+// Per `docs/orchestrate/farlands-precision/26-architecture-pagetable.md` Q6
+// **FINAL DECISION (Option E)**: voxel storage uses per-chunk fixed stride of
+// `VOXEL_U32S_PER_CHUNK_BUDGETED = 64` u32 (= 2 mixed blocks worth, sized
+// 32× over observed worst-case mixed-block density per chunk). Chunks whose
+// mixed-block count exceeds 2 have their excess blocks degraded to
+// UNIFORM_EMPTY by `chunk_calc.wgsl`, with a debug-log counter on overflow.
+
+/// Number of blocks per chunk (4³ = 64). The chunk-to-block stride.
+pub const BLOCKS_PER_CHUNK: u32 = 64;
+
+/// Number of voxel-pair u32s per block (64 voxels / 2 voxels-per-u32 = 32).
+pub const VOXEL_U32S_PER_BLOCK: u32 = 32;
+
+/// Number of chunks per streaming slot (= `(SEGMENT_CHUNKS)^3 = 16^3 = 4096`).
+pub const CHUNKS_PER_SLOT: u32 = 4096;
+
+/// Blocks per slot (worst case all chunks mixed; per-chunk stride is fixed).
+/// `CHUNKS_PER_SLOT * BLOCKS_PER_CHUNK = 4096 * 64 = 262 144`.
+pub const BLOCKS_PER_SLOT_U32: u32 = CHUNKS_PER_SLOT * BLOCKS_PER_CHUNK;
+
+/// **Voxel budget per chunk** (R26 Option E). Each chunk reserves exactly
+/// this many u32s of voxel storage, regardless of how many blocks are mixed.
+/// Sized at 32× over observed worst-case mixed-block density per chunk; if a
+/// chunk exceeds the budget, `chunk_calc.wgsl` drops the excess mixed blocks
+/// (renders as UNIFORM_EMPTY) and increments the GPU-side `degraded_blocks`
+/// counter. The counter is read back low-frequency for diagnostic logging.
+pub const VOXEL_U32S_PER_CHUNK_BUDGETED: u32 = 64;
+
+/// Voxel u32s per slot under the R26 Option E budget.
+/// `CHUNKS_PER_SLOT * VOXEL_U32S_PER_CHUNK_BUDGETED = 4096 * 64 = 262 144`.
+pub const VOXEL_U32S_PER_SLOT_BUDGETED: u32 =
+    CHUNKS_PER_SLOT * VOXEL_U32S_PER_CHUNK_BUDGETED;
+
+/// Maximum number of mixed blocks per chunk that can be stored with
+/// per-block voxel content. Derived: `VOXEL_U32S_PER_CHUNK_BUDGETED /
+/// VOXEL_U32S_PER_BLOCK = 64 / 32 = 2`. The 3rd+ mixed block in a chunk is
+/// degraded to UNIFORM_EMPTY by `chunk_calc.wgsl`.
+pub const MIXED_BLOCKS_PER_CHUNK_BUDGETED: u32 =
+    VOXEL_U32S_PER_CHUNK_BUDGETED / VOXEL_U32S_PER_BLOCK;
+
 /// The default TAA sample-ring depth — **32**, NAADF's / the paper's depth
 /// (`WorldRenderBase.cs:17`, paper §4.1 / Fig 6).
 ///

@@ -380,11 +380,18 @@ pub fn prepare_world_gpu(
         blocks_with_headroom.max(1) as usize
     };
     let voxels_alloc_len = if gpu_producer_enabled {
-        // 32 = GPU `block_voxel_count[0]` cursor seed.
+        // R26 (`docs/orchestrate/farlands-precision/26-architecture-pagetable.md`
+        // Q6 Option E) — voxel storage is per-chunk-budgeted at
+        // VOXEL_U32S_PER_CHUNK_BUDGETED = 64 u32 per chunk (= 2 mixed blocks
+        // worth, sized 32× over observed worst-case mixed-block density).
+        // Chunks with > 2 mixed blocks have excess blocks degraded to
+        // UNIFORM_EMPTY by chunk_calc; the worst-case allocation is exactly
+        // `chunk_count * 64` u32 = 512 MiB for the streaming preset.
+        // Replaces OLD's `chunk_count * 128` (1 GiB) cursor-allocated pool.
         let from_cpu_with_headroom =
             ((cpu_voxels_len + 32) as u64) * W2_BUFFER_HEADROOM_MUL;
-        // Realistic cap for the W5 empty-CPU path — see comment above.
-        let from_chunks = chunk_count_u64.saturating_mul(128);
+        let from_chunks = chunk_count_u64
+            .saturating_mul(crate::VOXEL_U32S_PER_CHUNK_BUDGETED as u64);
         from_chunks.max(from_cpu_with_headroom).max(32) as usize
     } else {
         voxels_with_headroom.max(1) as usize

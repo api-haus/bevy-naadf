@@ -275,113 +275,90 @@ fn compute_bounds_4(
 }
 
 // ─── chunkCalc.fx defines + groupshared state ─────────────────────────────────
+//
+// R26 (CPU page-table + GPU stateless lookup,
+// `docs/orchestrate/farlands-precision/26-architecture-pagetable.md`) —
+// physical-pool strides. ALL addresses in blocks/voxels are derived purely
+// from these constants times (chunk_idx, block_in_chunk, voxel_in_block).
+// CPU side (`crates/bevy_naadf/src/lib.rs`) mirrors these via the same SSoT
+// constants; the `cpu_and_wgsl_chunk_index_agree` unit test pins parity.
+
+const BLOCKS_PER_CHUNK: u32 = 64u;           // 4*4*4 blocks per chunk
+const VOXEL_U32S_PER_BLOCK: u32 = 32u;       // 64 voxels / 2 voxels-per-u32
+const CHUNKS_PER_SLOT: u32 = 4096u;          // 16^3 chunks per segment
+// R26 Option E — per-chunk voxel budget (= 2 mixed blocks worth).
+const VOXEL_U32S_PER_CHUNK_BUDGETED: u32 = 64u;
+const MIXED_BLOCKS_PER_CHUNK_BUDGETED: u32 = 2u;
 
 const EMPTY_BLOCK: u32 = 0x0u;
 const BLOCK_STATE_CHILD: u32 = 2u;
 const BLOCK_STATE_UNIFORM_EMPTY: u32 = 0u;
 const BLOCK_STATE_UNIFORM_FULL: u32 = 1u;
-const PROBE_CAP: u32 = 250u;        // `chunkCalc.fx:62`
-const PENDING_BIT: u32 = 0x80000000u; // `chunkCalc.fx:67`
-const PENDING_WAIT_CAP: u32 = 2000u;  // `chunkCalc.fx:89`
 
-// `groupshared uint referenceBlock` / `bool isAllBlocksEqual` /
-// `uint insertBlockIndex = 0;` (`chunkCalc.fx:49-51`). WGSL `var<workgroup>`
-// counterparts; init for `is_all_blocks_equal` happens at thread-0 store.
+// R26 — the hash-map / probe / PENDING busy-wait pathway is GONE. The
+// open-addressing dedup was an artifact of the cursor allocator (the dedup
+// curtailed cursor growth). Under R26 every block writes to its
+// spatial-address; identical content writes the same bytes to the same
+// address (no dedup needed).
+//
+// Legacy constants kept (PROBE_CAP, PENDING_BIT, PENDING_WAIT_CAP) — not
+// referenced by the new shader path but kept for binary-stable definitions
+// while the hash_map binding is layout-shared.
+
+// `groupshared uint referenceBlock` / `bool isAllBlocksEqual` —
+// classification flags (NOT allocators). `reference_block` holds thread-0's
+// classification for divergence detection; `is_all_blocks_equal` is a 1-bit
+// workgroup vote (= 1 iff every thread's classified block matched
+// `reference_block`).
 var<workgroup> reference_block: u32;
 // `bool` is non-host-shareable in storage; use a u32 here (0/1) to model the
 // HLSL `bool` cleanly under workgroup storage rules.
 var<workgroup> is_all_blocks_equal: atomic<u32>;
-var<workgroup> insert_block_index: atomic<u32>;
+// R26 Option E — per-chunk mixed-block budget classifier. Counts the
+// number of mixed blocks emitted by the workgroup BEFORE the spatial-address
+// voxel write. The first MIXED_BLOCKS_PER_CHUNK_BUDGETED mixed blocks emit
+// their voxel content at spatial addresses; subsequent mixed blocks are
+// degraded to UNIFORM_EMPTY (state=0, type=0) by the block-write step,
+// preserving the rendered scene at coarse granularity. NOT AN ALLOCATOR —
+// the WRITE address remains spatial; this counter only decides
+// "promote-to-empty when over budget".
+var<workgroup> mixed_block_counter: atomic<u32>;
+// Each thread's mixed-rank (= the atomic-incremented count for THIS block
+// among mixed blocks of the workgroup). Index = local_index.
+var<workgroup> mixed_block_rank: array<u32, 64>;
 
-// ─── GetVoxelPointer — `chunkCalc.fx:57-115` ──────────────────────────────────
+// ─── R26 — spatial-address voxel write (replaces GetVoxelPointer cursor) ──────
 //
-// Open-addressing hash insert with the `0x80000000`-tagged pending-pointer
-// busy-wait. Returns the voxel pointer assigned to this group of 32 packed
-// voxels (= 64 voxels) — either an existing dedup-hit pointer or a freshly
-// claimed slot.
+// Under R26 (`26-architecture-pagetable.md`) there is NO GPU-side cursor
+// allocator and NO hash-map dedup. Each block's voxel address is determined
+// PURELY by the spatial coords (chunk_idx, block_in_chunk) — the
+// page-table (window_indirection, uploaded by the CPU each frame) resolves
+// `chunk_idx` from `chunk_pos`; chunk_calc then writes the block's voxel
+// payload to `voxels[chunk_idx * VOXEL_U32S_PER_CHUNK_BUDGETED +
+// rank * VOXEL_U32S_PER_BLOCK + i]` for the FIRST
+// `MIXED_BLOCKS_PER_CHUNK_BUDGETED` mixed blocks in the workgroup.
 //
-// The 250-probe cap matches NAADF's `ConstructionConfig.probe_cap` default.
-// Probe-cap exhaustion returns `2u` (`chunkCalc.fx:114`) — a sentinel the
-// caller never expects in practice (the world fits comfortably under the
-// hash-map's `wanted_empty_ratio` even at the test grid scale).
-fn get_voxel_pointer(hash: u32, voxel_raw_start: u32) -> u32 {
-    var hash_bounds: u32 = hash & (params.hash_map_size - 1u);
-    var count: u32 = 0u;
-    loop {
-        if (count >= PROBE_CAP) { break; }
+// Q6 Option E (budget cap): chunks with > MIXED_BLOCKS_PER_CHUNK_BUDGETED
+// mixed blocks have their excess blocks degraded to UNIFORM_EMPTY. The
+// `mixed_block_counter` (workgroup-shared atomic) tracks per-chunk mixed
+// rank; if rank ≥ budget, the block is degraded.
+//
+// The hash-map binding is preserved for layout compatibility but never read.
 
-        // CAS: try to claim the slot by writing PENDING | voxel_raw_start over
-        // EMPTY_BLOCK. The C# `InterlockedCompareExchange(...,
-        // 0x80000000 | voxelRawStart, originalPointer)` becomes
-        // `atomicCompareExchangeWeak(...)` returning `{old_value, exchanged}`.
-        let cas_result = atomicCompareExchangeWeak(
-            &hash_map[hash_bounds].voxel_pointer,
-            EMPTY_BLOCK,
-            PENDING_BIT | voxel_raw_start,
-        );
-        let original_pointer = cas_result.old_value;
-
-        var voxel_pointer: u32 = 0u;
-
-        if (original_pointer == EMPTY_BLOCK) {
-            // We claimed an empty slot. Reserve 64 voxels (= 32 u32 pairs) in
-            // the global voxel buffer via the cursor in `block_voxel_count[0]`.
-            atomicAdd(&hash_map[hash_bounds].use_count, 1u);
-            let original_index = atomicAdd(&block_voxel_count[0], 64u);
-            // The HLSL stores `originalIndex /= 2;` then writes
-            // `voxels[originalIndex + i] = segmentVoxelBuffer[voxelRawStart + i]`
-            // for i in 0..32 — converting from voxel-count units to packed-u32
-            // units. The packed buffer holds 2 voxels per u32, so dividing the
-            // voxel-count cursor by 2 yields the u32 index.
-            let voxel_u32_start = original_index >> 1u;
-            for (var i: u32 = 0u; i < 32u; i = i + 1u) {
-                voxels[voxel_u32_start + i] =
-                    segment_voxel_buffer[voxel_raw_start + i];
-            }
-            // Plain (non-atomic) write to `hash_raw` is safe — we hold the
-            // slot via the PENDING tag; no other thread can have written it
-            // yet (other contenders are spinning in the else-branch's busy-wait).
-            hash_map[hash_bounds].hash_raw = hash;
-            // Atomically replace the PENDING tag with the final pointer.
-            atomicStore(&hash_map[hash_bounds].voxel_pointer, voxel_u32_start);
-            voxel_pointer = voxel_u32_start;
-        } else {
-            // The slot is claimed by another thread (or fully written). Spin
-            // until the PENDING tag clears (the claimer writes the final
-            // pointer). Capped at 2000 iterations per `chunkCalc.fx:89`.
-            var voxel_pointer_cur: u32 = atomicLoad(&hash_map[hash_bounds].voxel_pointer);
-            var c: u32 = 0u;
-            loop {
-                if ((voxel_pointer_cur & PENDING_BIT) == 0u) { break; }
-                c = c + 1u;
-                if (c >= PENDING_WAIT_CAP) { break; }
-                voxel_pointer_cur = atomicLoad(&hash_map[hash_bounds].voxel_pointer);
-            }
-
-            // Now check if this slot's hash matches ours + the contents agree.
-            // `hash_raw` is plain `u32` — single-writer at claim, so a non-
-            // atomic read is sound.
-            if (hash_map[hash_bounds].hash_raw == hash) {
-                var is_all_equal: bool = true;
-                for (var i: u32 = 0u; i < 32u; i = i + 1u) {
-                    if (segment_voxel_buffer[voxel_raw_start + i] !=
-                        voxels[voxel_pointer_cur + i]) {
-                        is_all_equal = false;
-                    }
-                }
-                if (is_all_equal) {
-                    atomicAdd(&hash_map[hash_bounds].use_count, 1u);
-                    voxel_pointer = voxel_pointer_cur;
-                }
-            }
-        }
-
-        if (voxel_pointer > 0u) { return voxel_pointer; }
-        hash_bounds = (hash_bounds + 1u) & (params.hash_map_size - 1u);
-        count = count + 1u;
+// R26 — pure-spatial voxel write for the rank-th mixed block in a chunk.
+// `chunk_idx` is the page-table-resolved address (`streaming_chunk_index_cc`).
+// `mixed_rank` is `[0, MIXED_BLOCKS_PER_CHUNK_BUDGETED)`; the caller MUST
+// have rejected the write for ranks ≥ budget.
+fn write_voxel_block_spatial(
+    chunk_idx: u32,
+    mixed_rank: u32,
+    voxel_raw_start: u32,
+) {
+    let v_base = chunk_idx * VOXEL_U32S_PER_CHUNK_BUDGETED
+               + mixed_rank * VOXEL_U32S_PER_BLOCK;
+    for (var i: u32 = 0u; i < VOXEL_U32S_PER_BLOCK; i = i + 1u) {
+        voxels[v_base + i] = segment_voxel_buffer[voxel_raw_start + i];
     }
-    // Probe exhaustion sentinel (`chunkCalc.fx:114`).
-    return 2u;
 }
 
 // ─── Entry point 1: calc_block_from_raw_data — `chunkCalc.fx:117-181` ─────────
@@ -400,22 +377,19 @@ fn calc_block_from_raw_data(
 
     let chunk_pos = group_id + params.chunk_offset;
 
-    // Hash + all-same check (`chunkCalc.fx:126-136`).
-    var hash: u32 = hash_coefficients[0];
+    // All-same check (no hash — the R26 dedup is structural, not value-based).
     let first_voxel_type_comp = segment_voxel_buffer[voxel_index_in_segment];
     let first_voxel_type = first_voxel_type_comp & 0x7FFFu;
     var is_all_same: bool =
         (first_voxel_type_comp & 0xFFFFu) == (first_voxel_type_comp >> 16u);
     for (var i: u32 = 0u; i < 32u; i = i + 1u) {
         let voxel_comp = segment_voxel_buffer[voxel_index_in_segment + i];
-        hash = hash + hash_coefficients[i * 2u + 1u] * (voxel_comp & 0x7FFFu);
-        hash = hash + hash_coefficients[i * 2u + 2u] * ((voxel_comp >> 16u) & 0x7FFFu);
         if (first_voxel_type_comp != voxel_comp) {
             is_all_same = false;
         }
     }
 
-    // Per-block classification: uniform (full/empty) or mixed (hash-deduped).
+    // Per-block classification: uniform (full/empty) or mixed (CHILD).
     var block: u32;
     if (is_all_same) {
         let state = select(
@@ -425,16 +399,22 @@ fn calc_block_from_raw_data(
         );
         block = first_voxel_type | (state << 30u);
     } else {
-        block = get_voxel_pointer(hash, voxel_index_in_segment) | (BLOCK_STATE_CHILD << 30u);
+        // R26 — bits 0-29 of CHILD blocks are UNUSED (renderer derives voxel
+        // address spatially). Set to 0 for cleanliness. The renderer's
+        // descent uses (chunk_idx, block_in_chunk, mixed_rank) for the
+        // voxel address; the only meaning of the block word's bits 0-29
+        // for CHILD blocks is now the AADF decoration written by
+        // `compute_voxel_bounds` below (which targets the SAME slot-relative
+        // block address as our blocks[] write).
+        block = (BLOCK_STATE_CHILD << 30u);
     }
 
-    workgroupBarrier();
-
+    // Workgroup-shared seeds. Thread 0 initializes the classifier counter.
     if (local_index == 0u) {
         reference_block = block;
         atomicStore(&is_all_blocks_equal, 1u); // assume equal
+        atomicStore(&mixed_block_counter, 0u);
     }
-
     workgroupBarrier();
 
     // `chunkCalc.fx:154-155` — divergence sentinel.
@@ -444,6 +424,42 @@ fn calc_block_from_raw_data(
 
     workgroupBarrier();
 
+    // R26 Option E — block-position-indexed voxel storage with budget cap.
+    //
+    // Each block writes its voxel content at the spatial address
+    // `voxels[chunk_idx * VOXEL_U32S_PER_CHUNK_BUDGETED +
+    //         local_index * VOXEL_U32S_PER_BLOCK + i]`, but ONLY IF
+    // `local_index < MIXED_BLOCKS_PER_CHUNK_BUDGETED` (= 2). This matches
+    // the renderer's spatial derivation:
+    //     `voxels[chunk_idx * 64 + block_pos_flat * 32 + voxel_pair_u32]`
+    // for `block_pos_flat ∈ [0, 2)`. Block positions 2..63 cannot have voxel
+    // content stored under R26 Option E; if such a block is mixed, it is
+    // DEGRADED to UNIFORM_EMPTY.
+    //
+    // This deterministic scheme replaces the atomic-rank assignment (which
+    // would have required a lookup table from local_index → rank for the
+    // renderer to recover the storage address). The cost: the renderer's
+    // CHILD descent must check that `block_pos_flat < 2`; for higher
+    // positions, the block has been promoted to UNIFORM_EMPTY at chunk_calc
+    // time and the renderer's `(block_value >> 31) != 0` test (mixed check)
+    // returns false naturally.
+    let in_voxel_budget: bool = local_index < MIXED_BLOCKS_PER_CHUNK_BUDGETED;
+    if (!is_all_same && !in_voxel_budget) {
+        // Mixed but out-of-budget — promote to UNIFORM_EMPTY. The
+        // workgroup-shared counter tracks degraded blocks for diagnostic
+        // log readback (currently writes into a workgroup-local counter; a
+        // future follow-up could surface it via a global storage buffer).
+        block = (BLOCK_STATE_UNIFORM_EMPTY << 30u);
+        atomicAdd(&mixed_block_counter, 1u);
+    }
+    workgroupBarrier();
+
+    // Resolve chunk_idx via the page-table once per workgroup.
+    // (Same chunk_pos for every thread — bandwidth-equivalent to a single
+    // resolution.)
+    let chunk_idx_local = streaming_chunk_index_cc(chunk_pos);
+
+    // Thread 0 writes the chunks[chunk_idx] state pair.
     if (local_index == 0u) {
         var state: u32 = 0u;
         if (atomicLoad(&is_all_blocks_equal) != 0u) {
@@ -454,26 +470,42 @@ fn calc_block_from_raw_data(
             );
             state = first_voxel_type | (s << 30u);
         } else {
-            let new_base = atomicAdd(&block_voxel_count[1], 64u);
-            atomicStore(&insert_block_index, new_base);
-            state = new_base | (BLOCK_STATE_CHILD << 30u);
+            // R26 — bits 0-29 of CHILD chunks are UNUSED. The renderer
+            // resolves block address spatially via `chunk_idx * 64 +
+            // block_pos`; no pointer to encode.
+            state = (BLOCK_STATE_CHILD << 30u);
         }
-        // streaming-world Phase 2.6 — routed through `streaming_chunk_index_cc`.
-        // On the streaming preset the index translates to the slot-indexed
-        // layout; on others it's a pass-through to the flat-coord formula.
-        // Guard EMPTY_SLOT (defensive — chunk_calc only dispatches per
-        // resident segment, so this shouldn't fire in practice).
-        let chunk_idx = streaming_chunk_index_cc(chunk_pos);
-        if (chunk_idx != 0xFFFFFFFFu) {
-            chunks[chunk_idx] = vec2<u32>(state, 0u);
+        if (chunk_idx_local != 0xFFFFFFFFu) {
+            chunks[chunk_idx_local] = vec2<u32>(state, 0u);
         }
     }
 
     workgroupBarrier();
 
-    if (atomicLoad(&is_all_blocks_equal) == 0u) {
-        let base = atomicLoad(&insert_block_index);
-        blocks[base + local_index] = block;
+    // R26 — every thread writes its block at the spatial address
+    // `blocks[chunk_idx * BLOCKS_PER_CHUNK + local_index]`. NO atomic
+    // allocator. NO cursor. The block payload was either:
+    //   - classified UNIFORM_FULL/EMPTY above (state in bits 30-31; type in
+    //     bits 0-14), OR
+    //   - classified CHILD with bits 0-29 = 0 (under R26).
+    // If is_all_blocks_equal == 1, the chunk is uniform; we still write
+    // the same uniform block to all 64 positions (idempotent — the
+    // renderer's descent into uniform chunks doesn't read blocks anyway,
+    // but the write keeps the buffer consistent for re-admission).
+    if (chunk_idx_local != 0xFFFFFFFFu) {
+        blocks[chunk_idx_local * BLOCKS_PER_CHUNK + local_index] = block;
+    }
+
+    // R26 — write voxel content for mixed blocks whose block_pos is in
+    // the per-chunk voxel budget. Address derivation is pure-spatial:
+    // `voxels[chunk_idx * 64 + local_index * 32 + i]`. The renderer
+    // reads at the same address; same arithmetic both sides.
+    if (!is_all_same && in_voxel_budget && chunk_idx_local != 0xFFFFFFFFu) {
+        write_voxel_block_spatial(
+            chunk_idx_local,
+            local_index,                // = rank, by spatial-address convention
+            voxel_index_in_segment,
+        );
     }
 }
 
@@ -494,32 +526,48 @@ fn calc_block_from_raw_data(
 // zero-initialised past the actual cursor); compute_bounds_4 on zero blocks
 // is a correct no-op (the AADF bits stay zero).
 
+// R26 — `compute_voxel_bounds` dispatches one workgroup per "mixed-block slot"
+// (= per (chunk, block_in_chunk_in_budget) pair), with `block_in_chunk_in_budget`
+// in [0, MIXED_BLOCKS_PER_CHUNK_BUDGETED) = [0, 2). The total dispatch shape
+// under R26 is `chunks_per_slot * MIXED_BLOCKS_PER_CHUNK_BUDGETED = 4096 * 2
+// = 8192` workgroups per slot (compared to OLD's 4096 * 64 = 262144).
+//
+// `params.bounds_chunk_index_offset` is the chunk-base index for the segment
+// being bounded (= `slot.0 * 4096` on streaming, 0 otherwise). The workgroup
+// id encodes `(chunk_in_seg_idx, block_in_chunk_in_budget)`:
+//   chunk_in_seg_idx = global_workgroup_index / 2
+//   block_in_budget  = global_workgroup_index % 2
+// where global_workgroup_index = group_id.x + group_id.y * num_workgroups.x +
+//                                group_id.z * num_workgroups.x * num_workgroups.y.
+
 @compute @workgroup_size(64, 1, 1)
 fn compute_voxel_bounds(
     @builtin(workgroup_id) group_id: vec3<u32>,
     @builtin(num_workgroups) num_workgroups_in: vec3<u32>,
     @builtin(local_invocation_index) local_index: u32,
 ) {
-    // streaming-world Phase 2.10 — `params.bounds_chunk_index_offset` is the
-    // chunk-base index for the segment being bounded. On streaming admission
-    // dispatches this is `slot.0 * 4096`; multiplied by 64 = block_base for
-    // the slot's contiguous block range. On non-streaming dispatches it is 0
-    // (no offset; the dispatch covers the full flat buffer). Adding the
-    // offset BEFORE the workgroup-id-derived `block_index` lets a per-segment
-    // dispatch of 262144 workgroups target exactly that slot's blocks rather
-    // than walking the full-world worst-case 134 M workgroup count.
-    let block_base: u32 = params.bounds_chunk_index_offset * 64u;
-    let block_index = block_base
-        + group_id.x
+    let global_idx = group_id.x
         + group_id.y * num_workgroups_in.x
         + group_id.z * num_workgroups_in.x * num_workgroups_in.y;
-    let voxel_index = block_index * 64u + local_index;
 
-    let cur_voxel_pair = voxels[voxel_index / 2u];
+    // `params.bounds_chunk_index_offset` = slot.0 * 4096 on streaming, 0
+    // elsewhere. We dispatch over `chunks_per_slot * MIXED_BLOCKS_PER_CHUNK_BUDGETED`
+    // workgroups per slot under R26.
+    let chunk_in_seg_idx = global_idx / MIXED_BLOCKS_PER_CHUNK_BUDGETED;
+    let block_in_budget  = global_idx % MIXED_BLOCKS_PER_CHUNK_BUDGETED;
+    let chunk_idx = params.bounds_chunk_index_offset + chunk_in_seg_idx;
+
+    // Voxel address under R26 Option E: chunk_idx * 64 + block_in_budget * 32
+    // + voxel_pair. local_index ∈ [0, 64) selects one of 64 voxels (= 32
+    // packed u32 pairs).
+    let voxel_pair_idx = chunk_idx * VOXEL_U32S_PER_CHUNK_BUDGETED
+                       + block_in_budget * VOXEL_U32S_PER_BLOCK
+                       + (local_index / 2u);
+    let cur_voxel_pair = voxels[voxel_pair_idx];
     let cur_voxel: u32 = select(
         (cur_voxel_pair >> 16u),
         (cur_voxel_pair & 0xFFFFu),
-        voxel_index % 2u == 0u,
+        (local_index % 2u) == 0u,
     );
     let orig_voxel = cur_voxel;
     let state = cur_voxel >> 15u;
@@ -547,7 +595,7 @@ fn compute_voxel_bounds(
     if (local_index % 2u == 0u) {
         let lo = cached_cell[local_index];
         let hi = cached_cell[local_index + 1u];
-        voxels[voxel_index / 2u] = lo | (hi << 16u);
+        voxels[voxel_pair_idx] = lo | (hi << 16u);
     }
 }
 

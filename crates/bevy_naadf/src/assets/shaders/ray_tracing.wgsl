@@ -35,6 +35,15 @@
 };
 #import "shaders/common.wgsl"::flatten_index
 
+// R26 (CPU page-table + GPU stateless lookup,
+// `docs/orchestrate/farlands-precision/26-architecture-pagetable.md`) —
+// physical-pool strides. Mirror in `chunk_calc.wgsl` constants block AND
+// `crates/bevy_naadf/src/lib.rs`. SSoT.
+const BLOCKS_PER_CHUNK_RT: u32 = 64u;
+const VOXEL_U32S_PER_CHUNK_BUDGETED_RT: u32 = 64u;
+const VOXEL_U32S_PER_BLOCK_RT: u32 = 32u;
+const MIXED_BLOCKS_PER_CHUNK_BUDGETED_RT: u32 = 2u;
+
 // W4 §3.6 / `commonRayTracing.fxh:203-220` — decompress the smallest-three
 // quaternion encoding back into a float4. The compression is in
 // `entity_handler.rs::compress_quaternion`; this is the inverse used by every
@@ -290,6 +299,12 @@ fn shoot_ray(
         // window-local chunk coords through the indirection table to the
         // correct slot in `chunks_buffer`. Non-streaming presets see the
         // pass-through flat-coord layout.
+        //
+        // R26 (CPU page-table) — also resolve the chunk_idx (page-table
+        // lookup) for use in the spatial block / voxel address derivation
+        // below. `streaming_chunk_index` returns `0xFFFFFFFFu` on
+        // page-fault (empty slot); we treat that as "uniform empty".
+        let chunk_idx_lookup = streaming_chunk_index(chunk_pos);
         let chunk_texel = streaming_chunk_load(chunk_pos);
         var cur_node: u32 = chunk_texel.x;
 
@@ -314,22 +329,38 @@ fn shoot_ray(
         var bounds_in_dir = vec3<u32>(1u, 1u, 1u);
 
         // `if (curNode.x >> 31)` — chunk is mixed (has children): descend.
-        if ((cur_node >> 31u) != 0u) {
+        // R26 — page-table page-fault sentinel: if `chunk_idx_lookup` is
+        // `0xFFFFFFFFu` (empty slot), the chunks_buffer read returned
+        // `(0, 0)` per `streaming_chunk_load`'s contract, so this CHILD
+        // branch can't fire from a page-fault path. Defensive: if we
+        // ever did enter the CHILD branch on a page-fault, the spatial
+        // derivation below would compute addresses inside the buffer's
+        // valid range (slot 0's range), reading whatever's there; the
+        // visual result would be a "wrong world" cell hit. To be safe,
+        // we early-out to the not-mixed branch.
+        if ((cur_node >> 31u) != 0u && chunk_idx_lookup != 0xFFFFFFFFu) {
             let block_pos_in_chunk = voxel_pos_in_chunk / 4u;
-            let block_index =
-                (cur_node & 0x3FFFFFFFu) + flatten_index(block_pos_in_chunk, 4u, 16u);
+            let block_pos_flat = flatten_index(block_pos_in_chunk, 4u, 16u);
+            // R26 — block address is purely spatial; chunk_idx encodes
+            // (slot, chunk_in_seg) via the page-table.
+            let block_index = chunk_idx_lookup * BLOCKS_PER_CHUNK_RT + block_pos_flat;
             cur_node = blocks[block_index];
             let voxel_pos_in_block = vec3<u32>(cur_cell) % 4u;
 
             let block_is_parent = (cur_node >> 31u) != 0u;
             if (block_is_parent) {
-                // Descend into the packed voxel buffer. The voxel index inside
-                // the block is flattened, then `voxelStartIndex` is a
-                // *u32-element* offset (two voxels per u32 —
-                // `02-research.md` divergence #4).
+                // R26 Option E — voxel storage is per-chunk-budgeted to
+                // MIXED_BLOCKS_PER_CHUNK_BUDGETED = 2 mixed blocks. Block
+                // positions >= 2 in a mixed chunk would have been
+                // promoted to UNIFORM_EMPTY by chunk_calc; the
+                // `block_is_parent` check above filters them. For
+                // positions < 2, derive the voxel address spatially.
                 let voxel_index_in_block = flatten_index(voxel_pos_in_block, 4u, 16u);
-                let voxel_start_index =
-                    (cur_node & 0x3FFFFFFFu) + voxel_index_in_block / 2u;
+                // Pure-spatial voxel address: chunk_idx * 64 + block_pos_flat * 32 +
+                //   voxel_pair_u32.
+                let voxel_start_index = chunk_idx_lookup * VOXEL_U32S_PER_CHUNK_BUDGETED_RT
+                                      + block_pos_flat * VOXEL_U32S_PER_BLOCK_RT
+                                      + voxel_index_in_block / 2u;
                 let cur_voxel_pair = voxels[voxel_start_index];
                 cur_node = (cur_voxel_pair >> (16u * (voxel_index_in_block & 0x1u))) & 0xFFFFu;
                 // A full voxel re-tags itself as uniform-full so the shared

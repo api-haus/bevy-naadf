@@ -34,20 +34,34 @@ Diagnose and fix the bug where voxels become 2× coarser at distance from origin
 - [x] V2 architecture v2-revised (`12b-architecture-v2-revised.md`) — F1 (a), F2 β, F3 LazyLock, F4 (a), Q7 gate-side
 - [x] Checkpoint commit `bb227f3` (pre-v2-impl)
 - [x] V2 impl dispatch (`15-impl-v2.md`); build PASS, tests 311/311 PASS, e2e gate runs, SSIM 0/10 (hard-required 0/7) — design honored but SSIM verdict NOT MET
-- [ ] User re-runs e2e gate + live binary; visual verification of v2 impl
+- [x] Palette recalibration (`16-palette-recalibration.md`); SSIM 5/10 PASS, regimes 1+3 confirmed; cold-start asymmetry at dist-50000 exposed
+- [x] Brute-force escape + diagnoses (`20-brute-force-summary.md`, `22-corruption-source-diagnosis.md`) — cursor allocator identified as load-bearing M1+M5 corruption source
+- [x] Cursor-removal architecture v1 (`23-architecture-cursor-removal.md`) → user-rejected (kept GPU-side per-slot atomic cursor for voxels)
+- [x] CPU page-table architecture v3 (`26-architecture-pagetable.md`, R26) — eliminates all GPU-side allocation
+- [x] **CPU page-table impl (R26)** (`27-impl-pagetable.md`); build PASS, 309 tests pass + 2 cursor-byte-equal tests `#[ignore]`-marked; SSIM gate **10/10 PASS** across 3 consecutive deterministic runs (hard-required 7/7); R3 walkback dist-5M lifted from 0.14 → 0.92+
+- [ ] User live visual check + cursor-byte-equal CPU oracle migration (follow-up)
 
 ## Open items
 
-- **SSIM gate FAIL post-Phase-12-v2.** All 4 walkback-identity checks fail
-  (0.20-0.75 range); cold-start determinism pairs involving dist-50000
-  fail hardest (~0.20); pairs not involving dist-50000 score ~0.75. The
-  v2 impl honors the architect's F1+F2+F3+F4 design exactly (verified via
-  five new pinning tests pre-impl-failing/post-impl-passing) but the
-  visible SSIM regression persists. Suspected root cause: TAA history
-  divergence at far→spawn teleport sequences and/or a renderer-side
-  state bug not addressed by Phase 12's residency-layer fix.
-  **Escalation: `delegate-reviewer` dispatch with failing PNG pair
-  recommended per `12b-architecture-v2-revised.md` § Risk & escalation.**
+- **CPU oracle migration for `gpu_algorithm1_vs_cpu_bit_exact` /
+  `runtime_gpu_producer_runs_and_matches_cpu_oracle_in_default_mode`.**
+  Both tests `#[ignore]`-marked in R26 impl pending oracle migration to
+  spatial addressing. Re-derive `aadf::construct::construct` to use the
+  R26 spatial layout, then re-enable.
+- **W2 edit path cursor mirror migration.** `aadf::edit::process_edit_batch`
+  and `WorldData::set_voxels_batch` still use cursor-based mirrors.
+  Streaming preset's W2 edit dispatch is currently broken (would write at
+  cursor addresses the new spatial renderer doesn't read). Not exercised
+  by the SSIM gate.
+- **Hash map / hash coefficients dead bindings.** Slots 5 (hash_map) and
+  7 (hash_coefficients) are still allocated but never read/written by
+  the R26 shader. Could be removed from the layout / allocator in a
+  follow-up cleanup.
+- **Per-chunk visible-block-count cap of 2.** Dense terrain (caves,
+  mountains with high-frequency surface) will produce visible holes.
+  Mitigation: dynamic per-slot budget via two-pass dispatch (count then
+  allocate). Flagged for future work; not needed for the current SSIM
+  gate which passes 0.92+ on the streaming preset.
 
 ## User-decided constraints
 - **Scope:** precision-only at the cast site. Do NOT touch residency/eviction. The "never returns to fine" symptom is presumed to resolve as a side-effect once seg_origin's contribution to noise is precision-correct (slots near origin re-admit with small seg_origin → no aliasing → fine voxels).
