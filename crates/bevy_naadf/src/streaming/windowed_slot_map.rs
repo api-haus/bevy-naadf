@@ -225,6 +225,48 @@ impl WindowedSlotMap {
         &self.generations
     }
 
+    /// farlands-precision Phase 18
+    /// (`docs/orchestrate/farlands-precision/19-coldstart-reset-impl.md`) —
+    /// gate-side state reset. Re-initialise the slot map to its post-`new`
+    /// shape: free-list filled in reverse order so `pop()` returns
+    /// `SlotIndex(0)` first, `origin` set to `IVec3::ZERO`, `world_to_slot`
+    /// and `slot_to_world` cleared, indirection filled with `EMPTY_SLOT`,
+    /// generations preserved (per-slot binding-generation counters are
+    /// monotonic — wrapping reset would re-collide with stale ACKs the
+    /// post-reset queue-flush is supposed to drop, but generations are
+    /// validated against the live mirror so leaving them alone is safe).
+    ///
+    /// This is a NEW operation specifically for the farlands-walkback gate
+    /// — it forces every `AdvanceDistance → InitialWarmup` transition to
+    /// see a truly cold-start residency rather than the warm post-walkback
+    /// state inherited from the prior distance. See Phase 18 diagnosis at
+    /// `docs/orchestrate/farlands-precision/18-coldstart-determinism.md`.
+    pub fn reset_to_initial(&mut self) {
+        let capacity = self.capacity() as usize;
+        self.free_list.clear();
+        // Push in REVERSE order so `pop()` returns SlotIndex(0) first —
+        // mirrors `WindowedSlotMap::new`.
+        for i in (0..capacity).rev() {
+            self.free_list.push(SlotIndex(i as u32));
+        }
+        self.world_to_slot.clear();
+        for entry in self.slot_to_world.iter_mut() {
+            *entry = None;
+        }
+        self.origin = IVec3::ZERO;
+        for entry in self.indirection.iter_mut() {
+            *entry = EMPTY_SLOT;
+        }
+        // Generations are intentionally NOT reset — they are monotonic
+        // counters used to discriminate stale ACKs from current bindings.
+        // Resetting would risk a future ACK with the same (slot, gen) key
+        // as a now-stale prior binding; leaving them in place + flushing
+        // the cross-world queues is the load-bearing race protection.
+
+        #[cfg(debug_assertions)]
+        self.audit_invariants();
+    }
+
     // --- atomic mutators (`&mut self`) -----------------------------------
 
     /// Atomically pop a free slot from the pool AND bind it to `world_seg`.

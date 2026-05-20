@@ -34,20 +34,46 @@ Diagnose and fix the bug where voxels become 2× coarser at distance from origin
 - [x] V2 architecture v2-revised (`12b-architecture-v2-revised.md`) — F1 (a), F2 β, F3 LazyLock, F4 (a), Q7 gate-side
 - [x] Checkpoint commit `bb227f3` (pre-v2-impl)
 - [x] V2 impl dispatch (`15-impl-v2.md`); build PASS, tests 311/311 PASS, e2e gate runs, SSIM 0/10 (hard-required 0/7) — design honored but SSIM verdict NOT MET
-- [ ] User re-runs e2e gate + live binary; visual verification of v2 impl
+- [x] Palette recalibration (`16-palette-recalibration.md`); SSIM 5/10 PASS (hard-required 3/7)
+- [x] Cold-start determinism diagnosis (`18-coldstart-determinism.md`) — only dist-50000 is true cold-start; subsequent distances inherit warm post-walkback residency state
+- [x] Checkpoint commit `e7329cf` (pre-state-reset fix)
+- [ ] Cold-start gate fix (`19-coldstart-reset-impl.md`) — Residency reset + cross-world PENDING_* queue flush + 64-tick post-settle GPU-drain delay; build PASS, tests 311/311 PASS, e2e gate runs, **SSIM 3/10 PASS (hard-required 2/7)**; structural per-distance state-leak between dist-5M/dist-50M observed (NOT gate-side fixable per the brief's scope); ESCALATION recommended
+- [ ] User runs the live binary and visually confirms the walk-back symptom is gone
 
 ## Open items
 
-- **SSIM gate FAIL post-Phase-12-v2.** All 4 walkback-identity checks fail
-  (0.20-0.75 range); cold-start determinism pairs involving dist-50000
-  fail hardest (~0.20); pairs not involving dist-50000 score ~0.75. The
-  v2 impl honors the architect's F1+F2+F3+F4 design exactly (verified via
-  five new pinning tests pre-impl-failing/post-impl-passing) but the
-  visible SSIM regression persists. Suspected root cause: TAA history
-  divergence at far→spawn teleport sequences and/or a renderer-side
-  state bug not addressed by Phase 12's residency-layer fix.
-  **Escalation: `delegate-reviewer` dispatch with failing PNG pair
-  recommended per `12b-architecture-v2-revised.md` § Risk & escalation.**
+- **dist-50000/01 app-boot half-noise** — first cold-start runs against
+  still-compiling pipelines / building bind groups / allocating
+  `WorldGpu`. The 64-tick post-settle GPU-drain delay covers the W3
+  bounds chain re-converge envelope for SUBSEQUENT distances (which
+  reuse already-compiled pipelines) but not for the very first boot.
+  Possible follow-ups: pre-boot pipeline warmup phase, GPU-
+  completion-gated predicate (poll `wgpu::SubmissionIndex`), or drop
+  dist-50000 from hard-required SSIM checks.
+
+- **Cross-distance state leak at dist-5M / dist-50M** — pre-fix, dist-5M
+  and dist-50M inherited the prior distance's warm spawn state so both
+  `/01` and `/03` showed the same converged scene (SSIM 0.92).
+  Post-fix, each distance runs its own cold-start at `/01` AND another
+  after teleport-back at `/03`. Both captures now show precision-wall-
+  style artefacts despite the camera being at SPAWN (coords ~2048
+  voxels, well below the 2^23 wall). Candidates: WorldGpu.blocks /
+  WorldGpu.voxels buffers not zeroed on reset; W3 bounds chain stale
+  data from prior far-position dispatches. The brief explicitly
+  disallowed streaming-code changes; fixing this requires a render-
+  world buffer zero on reset OR a longer post-settle delay (already
+  64 ticks; further bumping showed no improvement).
+
+- **Row 3 walkback dist-5M regression** (0.92 PASS → 0.14 FAIL) is a
+  subset of the above cross-distance state leak.
+
+- **Escalation recommended**: `delegate-reviewer` with failing PNG
+  triple attached (`dist-50000/01-spawn-initial.png`,
+  `dist-50000000/01-spawn-initial.png`, and
+  `dist-5000000/03-spawn-after-walkback.png`) to investigate the
+  cross-distance render-world state leak. The gate-side
+  architectural fix is structurally complete; the residual is
+  render-world state outside this dispatch's scope.
 
 ## User-decided constraints
 - **Scope:** precision-only at the cast site. Do NOT touch residency/eviction. The "never returns to fine" symptom is presumed to resolve as a side-effect once seg_origin's contribution to noise is precision-correct (slots near origin re-admit with small seg_origin → no aliasing → fine voxels).

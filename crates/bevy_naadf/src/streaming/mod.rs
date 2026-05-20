@@ -57,9 +57,10 @@ pub use noise_dispatch::{
     pop_admissions_batch_generation_validated,
     push_dispatched_once_ack, push_pending_admissions,
     queue_noise_terrain_pipeline, queue_noise_terrain_pipeline_with_handle,
-    seed_noise_terrain_shader, clear_streaming_bound_slots,
-    upload_window_indirection, NoiseTerrainParams, StreamingExtractRender,
-    StreamingShaderHandle, NOISE_TERRAIN_SHADER_PATH, NOISE_TERRAIN_SHADER_SRC,
+    reset_streaming_world_queues, seed_noise_terrain_shader,
+    clear_streaming_bound_slots, upload_window_indirection,
+    NoiseTerrainParams, StreamingExtractRender, StreamingShaderHandle,
+    NOISE_TERRAIN_SHADER_PATH, NOISE_TERRAIN_SHADER_SRC,
 };
 pub use residency::{
     apply_dispatch_acks, assert_vram_budget_sufficient, compute_slab_total_mib,
