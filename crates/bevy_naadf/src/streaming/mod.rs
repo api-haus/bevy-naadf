@@ -67,9 +67,9 @@ pub use noise_dispatch::{
 };
 pub use residency::{
     apply_dispatch_acks, assert_vram_budget_sufficient, compute_slab_total_mib,
-    residency_driver, segment_to_voxel_origin, target_origin_for_camera_seg,
-    world_voxel_to_segment, Residency, SlotIndex, StreamingDiagnostics,
-    WorldSegmentPos, SEGMENT_CHUNKS, SEGMENT_VOXELS,
+    is_streaming, residency_driver, segment_to_voxel_origin, streaming_residency,
+    target_origin_for_camera_seg, world_voxel_to_segment, Residency, SlotIndex,
+    StreamingDiagnostics, WorldSegmentPos, SEGMENT_CHUNKS, SEGMENT_VOXELS,
 };
 pub use sliding_window::{compute_window_delta, WindowDelta};
 pub use windowed_slot_map::{WindowedSlotMap, EMPTY_SLOT};

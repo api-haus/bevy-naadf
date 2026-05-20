@@ -219,6 +219,24 @@ impl Residency {
         (self.dispatched_once.len() as u32) == Self::total_slots()
     }
 
+    /// streaming-edit-mousepaint Phase 2 (`docs/orchestrate/streaming-edit-
+    /// mousepaint/02-debug.md` — SSoT lift) — return `true` iff this
+    /// residency represents an active streaming preset.
+    ///
+    /// The discriminator is `window.capacity() > 1`: the non-streaming
+    /// install path (`install_vox_in_fixed_world` and friends) does not
+    /// insert a `Residency` at all; the streaming preset's
+    /// `Residency::empty` initializes `WindowedSlotMap` with the streaming
+    /// window size which has `capacity = 16 * 2 * 16 = 512 > 1`. Mirrors
+    /// the WGSL `arrayLength(&window_indirection) <= 1u` non-streaming
+    /// short-circuit (`world_change.wgsl:144`).
+    ///
+    /// Pairs with the free [`is_streaming`] / [`streaming_residency`] fns
+    /// below for `Option<&Residency>` consumers.
+    pub fn is_streaming(&self) -> bool {
+        self.window.capacity() > 1
+    }
+
     // ---------------------------------------------------------------------
     // streaming-world Phase 2.14.d — `StreamingDiagnostics` analytical surface
     //
@@ -441,6 +459,41 @@ pub fn target_origin_for_camera_seg(cam_seg: IVec3) -> IVec3 {
     let half_z = (WORLD_SIZE_IN_SEGMENTS.z as i32) / 2;
     let _ = cam_seg.y; // intentionally unused — Y origin pinned at 0.
     IVec3::new(cam_seg.x - half_x, 0, cam_seg.z - half_z)
+}
+
+/// streaming-edit-mousepaint Phase 2 — SSoT for "is the streaming preset
+/// active for this `Option<&Residency>`?". Returns `true` iff `residency`
+/// is `Some` AND its `WindowedSlotMap` carries the streaming-preset
+/// `capacity > 1` discriminator.
+///
+/// Replaces 9 inline copies of the pattern
+/// `residency.is_some_and(|r| r.window.capacity() > 1)` /
+/// `residency.filter(|r| r.window.capacity() > 1).is_some()` across
+/// `world/data.rs` and `editor/tools.rs`.
+///
+/// Pairs with [`streaming_residency`] for callers that need to thread
+/// the `&Residency` through (e.g. for the subsequent
+/// [`streaming_chunk_index`](crate::streaming::streaming_chunk_index)
+/// call). Pairs with [`Residency::is_streaming`] (method form) when the
+/// caller already has a `&Residency` directly.
+///
+/// The non-streaming branch's `window.capacity() <= 1` mirrors the WGSL
+/// `arrayLength(&window_indirection) <= 1u` short-circuit at
+/// `world_change.wgsl:144`.
+pub fn is_streaming(residency: Option<&Residency>) -> bool {
+    residency.is_some_and(|r| r.is_streaming())
+}
+
+/// streaming-edit-mousepaint Phase 2 — paired with [`is_streaming`].
+/// Returns `Some(&Residency)` iff [`is_streaming`] returns `true` for the
+/// same input. Used at call sites that need the borrow after the predicate
+/// check (e.g. for `streaming_chunk_index(_, &r.window, _)` calls).
+///
+/// Replaces 4 inline copies of the pattern
+/// `residency.filter(|r| r.window.capacity() > 1)` across
+/// `world/data.rs:296, 525, 959, 1259, 1429`.
+pub fn streaming_residency(residency: Option<&Residency>) -> Option<&Residency> {
+    residency.filter(|r| r.is_streaming())
 }
 
 /// VRAM budget pre-flight check per `02-design.md` § A.4. Panics with a clear

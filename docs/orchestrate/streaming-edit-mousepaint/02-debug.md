@@ -1196,3 +1196,432 @@ creep at impl time without acknowledgement) was the regression
 class W2 itself caught (per § 8.10).
 
 
+---
+
+## Investigation (Phase 2, 2026-05-20)
+
+### HEAD + drift
+
+`git rev-parse HEAD` = `c479ac461530d39b0d18ea9666bf766ad69a6786` — matches the
+brief's expected Phase 1 checkpoint commit exactly. No drift since Phase 1.
+
+### Verifying Phase 1's deliverables landed
+
+Phase 1's named extractions verified by Read at HEAD:
+
+1. **`editor::pick_and_dispatch_brush`** — `crates/bevy_naadf/src/editor/mod.rs:170-308`.
+   Public free function; takes `&mut WorldData`, `&mut EditorState`, `&Camera`,
+   `&GlobalTransform`, `Vec2 cursor_pos`, `Option<&Residency>`, `bool lmb_pressed`,
+   `bool lmb_just_pressed`, `f32 time_delta_secs`. Returns `EditDispatchResult`.
+2. **`apply_edit_tool`** wrapper — `editor/mod.rs:330-389` — now reads cursor +
+   LMB + camera from SystemParams, then calls `pick_and_dispatch_brush` at
+   `:378-388`. Production behaviour is the extracted body verbatim — verified
+   no logic divergence between the old inline and the new helper call.
+3. **`EditDispatchResult` struct** — `editor/mod.rs:127-140`. Three fields:
+   `hover_hit: Option<RayHit>`, `brush_fired: bool`, `brush_world_pos: Option<Vec3>`.
+4. **New gate file** — `crates/bevy_naadf/src/e2e/streaming_mouse_pick.rs`
+   (562 lines). Layered on `streaming_edit`'s walkback + birdseye, swaps the
+   brush trigger from direct `cube_brush` to synthetic-cursor `pick_and_dispatch_brush`.
+5. **CLI wiring** — `Gate::StreamingMousePick` variant + the
+   `apply_streaming_mouse_pick_defaults` overlay are wired in `cli.rs` /
+   `e2e_render.rs` / `e2e/driver.rs` (verified by ripgrep at HEAD).
+
+All Phase 1 deliverables landed exactly as the impl log says. No "extraction
+was theoretically pure but actually drifted" gotcha — the helper is the body.
+
+### Verifying the FOUR asymmetries against current code
+
+Re-confirmed each at HEAD `c479ac4`:
+
+1. **`ray_traversal:452-455`** — `let size_v = self.size_in_chunks * 16` is the
+   "world extent". Verified.
+2. **`ray_traversal:457-467`** — `world_min = Vec3::splat(0.1); world_max =
+   size_v - Vec3::splat(0.1); ... if !aabb_contains_point(...) { let dist =
+   world_bb_dist?; ... }`. The `?` at line 465 returns `None` from the entire
+   function when the ray origin is outside the (fake) world AABB AND the ray
+   doesn't intersect it.
+3. **`ray_traversal:502-510`** — `cur_cell.x >= sx || cur_cell.y >= sy ||
+   cur_cell.z >= sz` per-step bounds check, terminating DDA at window edge.
+4. **`ray_traversal:545`** — `if chunk_idx >= self.chunks_cpu.len() { return None; }`
+   immediately after the streaming chunk_idx derivation. On streaming
+   `chunks_cpu.len() == 0` (or at most contains a few cube-brush spatial
+   writes); the check fires on every ray-pick.
+5. **`get_voxel_type:663-730`** — exactly the same asymmetries; line numbers
+   verified. Used by `paint_brush:197-202` via `world_data.get_voxel_type(voxel)`.
+
+### Verifying the SSoT predicate count (Phase 1 said 9; verify again)
+
+```
+grep -n "window.capacity()" world/data.rs editor/tools.rs streaming/{chunk_index,residency}.rs
+```
+
+Returns:
+- `world/data.rs:246` — `is_streaming = residency.is_some_and(|r| r.window.capacity() > 1)`
+- `world/data.rs:296` — `streaming = residency.filter(|r| r.window.capacity() > 1)`
+- `world/data.rs:525` — `.filter(|r| r.window.capacity() > 1)`
+- `world/data.rs:789` — `is_streaming = residency.is_some_and(|r| r.window.capacity() > 1)`
+- `world/data.rs:959` — `streaming = residency.filter(|r| r.window.capacity() > 1)`
+- `world/data.rs:1259` — `streaming = residency.filter(|r| r.window.capacity() > 1)`
+- `world/data.rs:1429` — `streaming = residency.filter(|r| r.window.capacity() > 1)`
+- `editor/tools.rs:54` — `streaming = residency.is_some_and(|r| r.window.capacity() > 1)`
+- `editor/tools.rs:95` — `streaming = residency.is_some_and(|r| r.window.capacity() > 1)`
+
+**9 inlined call sites**, agreeing with Phase 1's count. Two forms:
+- `Option<&Residency>::is_some_and(|r| r.window.capacity() > 1)` → `bool`
+- `Option<&Residency>::filter(|r| r.window.capacity() > 1)` → `Option<&Residency>`
+
+Plus the canonical SSoT use at `streaming/chunk_index.rs:60`
+(`if window.capacity() <= 1 { ... }`) and the residency-internal uses at
+`residency.rs:253, 935, 1204, ...` (these are unrelated — they read
+`self.window.capacity()` directly to size assertions and budget logs;
+NOT the same "is streaming preset active" predicate).
+
+### Phase 1's design assumption about "CPU mirror stays empty" — REFINEMENT
+
+Phase 1's rejection of direction (A) was based on the assertion:
+
+> If admission populates `chunks_cpu`, the brush write path's post-loop write
+> becomes meaningful again (which it isn't, on streaming, by design).
+
+I dug into `set_voxels_batch` and `set_chunks_uniform_batch` to verify this
+load-bearing claim. **It is partially incorrect**:
+
+- **`set_voxels_batch:1164-1166`** (the chunk-layer post-loop write):
+  ```rust
+  if chunk_idx_flat < self.chunks_cpu.len() {
+      self.chunks_cpu[chunk_idx_flat] = new_chunk_value;
+  }
+  ```
+  Under streaming `chunk_idx_flat = usize::MAX` (line 857-864 sets the sentinel).
+  `usize::MAX < chunks_cpu.len()` is ALWAYS false regardless of `chunks_cpu.len()`
+  (because `chunks_cpu.len() ≤ isize::MAX < usize::MAX`). **The write is
+  unconditionally bounds-checked-no-op'd on streaming, independent of how full
+  `chunks_cpu` is.** Phase 1's worry that populating `chunks_cpu` would re-enable
+  this write is incorrect.
+
+- **`set_chunks_uniform_batch:1300-1307`** (the inside-chunk fast path):
+  ```rust
+  if self.chunks_cpu.len() <= ci {
+      self.chunks_cpu.resize(ci + 1, 0);
+  }
+  self.chunks_cpu[ci] = new_state;
+  ```
+  where `ci = chunk_idx_spatial as usize`. This **already lazy-extends
+  `chunks_cpu` at spatial offsets on streaming**. So `chunks_cpu` is not
+  empty on streaming — it's sparsely populated with whatever inside-chunk
+  brushes have run. The "stays empty by intent" claim is specifically about
+  `set_voxels_batch`'s chunk-layer + unedited terrain — not about the
+  buffer as a whole.
+
+- **`set_voxels_batch:1054-1059`** (the per-block voxel write):
+  ```rust
+  let needed = voxel_ptr_spatial as usize + 32;
+  if self.voxels_cpu.len() < needed { self.voxels_cpu.resize(needed, 0); }
+  self.voxels_cpu[voxel_ptr_spatial as usize..needed].copy_from_slice(&payload);
+  ```
+  **`voxels_cpu` is already lazy-extended at SPATIAL offsets on streaming.**
+  Same shape applies to `blocks_cpu:1129-1140` (line 1137-1140 resizes by
+  `block_ptr + 64`).
+
+**Conclusion:** Phase 1's design is correct in intent but overcomplicated.
+The simpler refinement — **reuse the existing `chunks_cpu/blocks_cpu/voxels_cpu`
+as the spatial mirror, populated by a GPU→CPU snapshot system on streaming** —
+preserves every existing write invariant and avoids introducing a new
+`RayPickMirror` resource. This is direction (D) **reduced to the minimum
+surgical change** — see Design refinements (Phase 2) below.
+
+### Snapshot mechanism — feasibility check
+
+The existing `populate_cpu_mirror_from_gpu_producer` (`render/construction/
+mod.rs:997-1153`) is a one-shot GPU→CPU readback of `chunks_buffer + blocks +
+voxels` into `WorldData.chunks_cpu/blocks_cpu/voxels_cpu`. Gated by
+`gpu_producer_has_run && !cpu_mirror_populated`, AND short-circuited for
+streaming presets at lines 1017-1036 (`model_data.is_none()` branch — the
+streaming preset doesn't install `ModelDataRender` so this branch fires).
+
+**The minimum-surgery fix is to remove the streaming short-circuit** at
+lines 1017-1036 conditionally on a streaming-detection signal (e.g.
+`world_gpu.chunks_size_in_chunks` shape vs `Residency::is_cold_start_complete`)
+and route the readback through for streaming too, sized to the streaming
+preset's GPU buffer extents.
+
+**Cost:** the existing implementation already reports "~10-20 ms one-shot at
+startup" for non-streaming Oasis. For streaming the chunks_buffer is sized to
+the window extent `(256, 32, 256) × 8B = 16.7 MiB`; blocks/voxels are
+GrowableBuffers sized at build-once + edit growth — typically ~16 MiB each
+(streaming start). Total ~50 MiB readback, ~30-50 ms — acceptable one-shot
+cost at warmup completion.
+
+**Timing:** the gate fires AFTER cold-start warmup completes
+(`Residency::is_cold_start_complete()` true) — so a snapshot triggered by
+the cold-start-complete edge populates the mirror before the gate's
+mouse-pick fires.
+
+### One-shot vs continuous snapshot — coverage analysis
+
+A **one-shot at cold-start-complete** populates the mirror for every chunk
+resident at that moment. For the gate's spawn-area pose, this is sufficient.
+For the user's live binary visual check, this is sufficient IF they paint
+on spawn-area terrain (the universal symptom). If the user roams to a
+fresh segment, the new segment's GPU state is not mirrored → ray_traversal
+for clicks over that segment still returns None. **This is acknowledged
+as a follow-up scope (Phase 2.5 / future orchestration) — flagged in
+side-notes.**
+
+A **per-admission re-snapshot** would fix the camera-roaming case but
+adds ~30-50 ms per admission cycle to the streaming hot path. For the
+gate this is unnecessary; for the user's experience it would be welcome
+but it's beyond this dispatch's scope per the brief's "Forbidden Move #2"
+(no widening into the GPU-overwrite follow-up class).
+
+### Direction (D) is implementable as designed, but Phase 2 refines it
+
+Phase 1's "RayPickMirror as separate resource" is overengineered. The
+existing `WorldData.chunks_cpu/blocks_cpu/voxels_cpu` is the natural home
+because:
+- The brush write path already writes there at spatial offsets.
+- `ray_traversal` already reads from there.
+- No new resource type, no new SystemParam threading, no new sync semantics.
+
+**Refinement: reuse `WorldData.chunks_cpu/blocks_cpu/voxels_cpu`; lift the
+streaming short-circuit in `populate_cpu_mirror_from_gpu_producer` and
+gate the streaming branch on cold-start-complete.**
+
+This is within direction (D)'s envelope — Phase 1 itself said in the
+Side-note S3: "snapshot the GPU buffers back to a SEPARATE main-world
+resource that the editor reads"; the refinement is just "use the existing
+resource instead of a separate one because invariant analysis shows it's
+safe". Documented in Design refinements (Phase 2) below.
+
+## Design refinements (Phase 2, 2026-05-20)
+
+Phase 1's design specified a separate `RayPickMirror` resource. Phase 2
+refines this to **reuse the existing `WorldData.chunks_cpu/blocks_cpu/
+voxels_cpu`** mirror. Concrete plan:
+
+### Item 0 — SSoT lift
+
+Add `pub fn Residency::is_streaming(&self) -> bool` (method on `Residency`)
+and a free `pub fn is_streaming(residency: Option<&Residency>) -> bool` in
+`streaming::residency` (or in a small `is_streaming` helper). The free fn
+is the one all 9 call sites consume. Replace:
+- `world/data.rs:246, 296, 525, 789, 959, 1259, 1429` (7 sites)
+- `editor/tools.rs:54, 95` (2 sites)
+
+All 9 sites are semantically `is the streaming preset active given an
+`Option<&Residency>`?`. The two forms diverge only in return type:
+- `is_some_and` form → `bool`
+- `.filter` form → `Option<&Residency>`
+
+The free fn returns `bool`; the `.filter` callers retain their existing
+pattern (`residency.filter(|r| is_streaming(Some(*r)))` is awkward; better
+to add a second helper `streaming_residency(r: Option<&Residency>) ->
+Option<&Residency>` that returns the residency iff streaming). I'll add
+both.
+
+### Items 1-3 — `ray_traversal` bounds widening
+
+Apply the same shape as `editor::tools::brush_chunk_aabb` / `brush_aabb`:
+
+```rust
+let streaming = is_streaming(residency);
+if !streaming {
+    // existing world-AABB entry test + per-step bounds check
+}
+```
+
+Specifically:
+- **Item 1 (line 452-455):** the `size_v == 0` short-circuit stays
+  (defensive); under streaming the absolute world-extent check disappears.
+- **Item 2 (line 457-467):** wrap the world-AABB entry test in
+  `if !streaming { ... }`. Under streaming we skip the early entry-distance
+  adjustment — the DDA loop starts at `ray_origin` directly.
+- **Item 3 (line 502-510):** wrap the per-step bounds check in
+  `if !streaming { ... }`. Under streaming, the loop relies on:
+  - the `streaming_chunk_index` page-fault `None` return (line 537) as the
+    "left the resident window" signal — already in place; AND
+  - the existing `chunk_idx >= self.chunks_cpu.len()` check (line 545) as
+    the "stepped past the snapshot mirror's growable extent" backstop —
+    works once the snapshot system populates the mirror.
+
+### Item 4 — `chunks_cpu.len()` check + sparse-CPU-mirror read
+
+This is the load-bearing one. Two parts:
+
+**Part A** (snapshot system): add a render-world extract-schedule system
+that, on streaming presets, after cold-start completes, performs a
+one-shot full GPU→CPU readback of `chunks_buffer + blocks + voxels` into
+`WorldData.chunks_cpu/blocks_cpu/voxels_cpu`. Reuses the implementation
+pattern of `populate_cpu_mirror_from_gpu_producer` (synchronous map_async
++ device.poll), but:
+- gated on the streaming preset + `StreamingExtractRender.cold_start_complete`
+  instead of `gpu_producer_has_run && !cpu_mirror_populated`;
+- sized by `world_gpu.chunks_size_in_chunks` (= the window extent;
+  `(256, 32, 256)` = 16.7 MiB chunks);
+- blocks/voxels sized by the GPU `block_voxel_count` cursor (mirrors the
+  existing non-streaming readback's sizing).
+
+Use a new field on `ConstructionGpu`: `streaming_cpu_mirror_populated: bool`
+(or a `Once` latch on the system). The system writes the mirrors and
+flips the latch; subsequent frames short-circuit.
+
+**Part B** (`ray_traversal` body): line 545's bounds check
+`if chunk_idx >= self.chunks_cpu.len() { return None; }` doesn't need
+modification. After Part A populates the mirror, the spatial chunk_idx
+returned by `streaming_chunk_index` always lands within
+`chunks_cpu.len()` for resident terrain. For pages-faulted chunks
+(`streaming_chunk_index` returns `None` or `EMPTY_SLOT_IDX`), the
+existing line 537 `return None` already handles it.
+
+### `get_voxel_type` widening
+
+The function currently doesn't take `Option<&Residency>`. Add the
+parameter, then apply the same shape:
+- Skip the `pos >= size_v` check under streaming (`is_streaming(residency)`).
+- The chunk_idx derivation needs to route through `streaming_chunk_index`
+  the same way `ray_traversal` does (currently it uses a flat pass-through
+  formula — line 671-675).
+
+This requires updating `paint_brush:197-202` (the only CPU-side caller)
+to pass `residency` through.
+
+### Implementation order
+
+Strict order to keep build-green checkpoints:
+
+1. SSoT lift (Item 0) — independent of everything else, lowest blast radius.
+2. `get_voxel_type` widening + `paint_brush` call site update — pure
+   plumbing, no behaviour change for non-streaming.
+3. `ray_traversal` items 1-3 — bounds widening only; doesn't fix item 4
+   alone, but does the world-AABB + per-step widening.
+4. Snapshot system — the render-world system; once landed, item 4 resolves
+   for the gate scope.
+5. Verify gate PASSes ×3 streaming + ×2 reference + all sanity gates.
+
+### Snapshot system — concrete shape
+
+**Location**: `crates/bevy_naadf/src/render/construction/mod.rs`
+(co-located with `populate_cpu_mirror_from_gpu_producer`).
+
+**Function name**: `populate_streaming_cpu_mirror_from_gpu` — one-shot
+GPU→CPU readback on streaming presets at cold-start-complete.
+
+**SystemParams**:
+- `main_world: ResMut<MainWorld>` — Bevy-sanctioned mut access to main world
+- `gpu: Option<ResMut<ConstructionGpu>>` — has the `block_voxel_count` cursor
+- `world_gpu: Option<Res<WorldGpu>>` — has chunks_buffer + blocks + voxels
+- `streaming_extract: Option<Res<StreamingExtractRender>>` — has
+  `cold_start_complete` + `streaming_mode_active`
+- `render_device: Res<RenderDevice>` + `render_queue: Res<RenderQueue>`
+
+**Gates**:
+- `streaming_extract.streaming_mode_active == true`
+- `streaming_extract.cold_start_complete == true`
+- `gpu.streaming_cpu_mirror_populated == false`
+- `world_gpu` + `gpu.block_voxel_count` are both `Some`
+
+**Body**: copy-from `populate_cpu_mirror_from_gpu_producer`:
+1. readback `block_voxel_count` (2 u32s) → `voxels_u32_count`, `blocks_u32_count`
+2. readback `chunks_buffer` (chunk_count × 2 u32s, take `.x` only)
+3. readback blocks + voxels
+4. write to `world_data.chunks_cpu/blocks_cpu/voxels_cpu` via `MainWorld`
+5. flip `streaming_cpu_mirror_populated = true`
+
+**Wiring**: add to the extract-schedule alongside `populate_cpu_mirror_from_gpu_producer`
+(line 4198 in `add_systems`).
+
+### Coverage limitation acknowledgement
+
+This is **one-shot at cold-start-complete**, NOT continuous. The user's
+roaming-camera scenario (admitting a new segment, then trying to paint on
+it before a manual re-snapshot) is NOT covered. The gate scope IS covered
+because the gate fires at the post-cold-start birdseye pose.
+
+A continuous (per-admission) re-snapshot would require either:
+- a render-world system that re-runs the readback on every frame with
+  admissions/evictions, OR
+- a per-slot incremental readback driven by `StreamingExtractRender.admissions_this_frame`.
+
+Both are follow-up work flagged in Phase 2 side-notes. The brief
+explicitly forbids widening into the W2 GPU-overwrite class; the
+continuous-snapshot work is a separate follow-up the orchestrator can
+sequence after this gate-PASSing fix lands.
+
+## Decisions & rejected alternatives (Phase 2, 2026-05-20)
+
+| Decision | Won | Rejected | Why |
+|---|---|---|---|
+| Snapshot target | Reuse `WorldData.chunks_cpu/blocks_cpu/voxels_cpu` | New `RayPickMirror` resource (Phase 1's spec) | Invariant analysis showed `set_voxels_batch:1164-1166` is unconditionally bounds-check-no-op'd under streaming (`chunk_idx_flat = usize::MAX < chunks_cpu.len()` is always false), and `set_chunks_uniform_batch:1300-1307` already lazy-extends `chunks_cpu` at spatial offsets. Phase 1's worry about "polluting" the brush write path's invariants is incorrect — the invariants already accommodate sparse spatial population. Reusing the existing mirror avoids a new resource + new SystemParam threading + new sync semantics, and is strictly less code. |
+| Snapshot cadence | One-shot at cold-start-complete | Per-admission incremental; per-frame full | One-shot covers the gate scope + the user's spawn-area visual check (the universal-symptom fix). Per-admission incremental needs a per-slot readback API + a sync point that doesn't yet exist (the streaming dispatch chain is fully GPU-side); per-frame full would be ~50 ms per frame, unacceptable for interactive use. The user's roaming-camera case is acknowledged as out of scope for this dispatch (flagged in side-notes). |
+| SSoT lift API | Free `fn is_streaming(Option<&Residency>) -> bool` + `fn streaming_residency(Option<&Residency>) -> Option<&Residency>` | Method `Residency::is_streaming(&self) -> bool` only | Method-only loses the natural `Option<&Residency>` consumption pattern (callers would need `residency.is_some_and(\|r\| r.is_streaming())` — still inline ceremony). Free fns absorb the `Option` handling cleanly. Both forms are needed: 7 sites take `bool`, 2 sites take the `Option<&Residency>` filter for the next-step `.window` access. |
+| `get_voxel_type` signature change | Add `Option<&Residency>` parameter | Leave unchanged + accept Paint broken on streaming | Paint is part of the user's interactive editing surface; leaving it broken is a partial fix. The signature change ripples to exactly one call site (`paint_brush:197-202`) + the existing `editor::tests` (which pass `None`, no behaviour change). Minimal cost. |
+| `streaming_cpu_mirror_populated` latch home | Field on `ConstructionGpu` | Static Mutex<bool> latch | Field is the same shape as the existing `gpu_producer_has_run` / `cpu_mirror_populated` latches in `ConstructionGpu`; matches the codebase convention. Lifecycle is identical (one-shot at startup). |
+| `paint_brush:197-202` get_voxel_type call | Pass `residency` through | Inline an `Option<VoxelTypeId>` check that bypasses the call under streaming | Bypassing changes Paint's semantics (it stops being "only replace non-empty" under streaming). The fix is to make `get_voxel_type` work correctly under streaming, not to special-case the caller. |
+
+## Assumptions made (Phase 2, 2026-05-20)
+
+1. **`StreamingExtractRender.cold_start_complete` reaches `true` during
+   the e2e gate's warmup window.** Verified by Phase 1's gate run logs
+   showing the warmup completed successfully (3 runs); the cold-start
+   complete signal is derived from `Residency::is_cold_start_complete()`
+   which the existing `streaming-edit` and `farlands-walkback` gates
+   already depend on. Risk: if the snapshot is gated on cold_start_complete
+   but the gate races ahead of the readback, the mirror could be empty
+   when the mouse-pick fires. Mitigation: run the snapshot system in the
+   render-world `ExtractSchedule` (runs before the main-world `Update`
+   that drives the mouse-pick), and verify the gate's `MOUSE_PICK_RESULT`
+   stash isn't empty post-run.
+
+2. **GPU→CPU readback of `blocks` + `voxels` GrowableBuffers using
+   `block_voxel_count` cursor sizes works for streaming.** The existing
+   `populate_cpu_mirror_from_gpu_producer` does exactly this for non-
+   streaming presets. The cursors are atomic counters maintained by
+   `chunk_calc` + the W2 edit dispatch; they should be identically
+   semantically usable on streaming. Risk: streaming's per-admission
+   chunk_calc dispatch may not synchronize cursor writes with the
+   extract-schedule readback. If the cursor reads a stale value the
+   readback may miss recently-produced blocks/voxels. Mitigation: the
+   gate fires AFTER cold-start-complete, by which time all 512 slots
+   have run chunk_calc at least once; the cursor reflects post-cold-start
+   state. Edits don't happen before the mouse-pick fires (the gate is
+   the first edit).
+
+3. **The streaming preset's `WorldGpu.chunks_size_in_chunks` matches
+   `WorldData.size_in_chunks`.** Verified at install (`voxel/grid.rs:168`
+   sets `size_in_chunks = WORLD_SIZE_IN_CHUNKS = (256, 32, 256)`) and at
+   `prepare_world_gpu:240` (`size = extracted.size_in_chunks`). Both
+   are `(256, 32, 256)` → 2_097_152 chunks → 16.7 MiB chunks_buffer.
+   This is the window extent under streaming, NOT a fake-world extent.
+
+4. **The brush write path's lazy-extend at spatial offsets composes with
+   the snapshot system's full-size mirror.** The snapshot system writes
+   `chunks_cpu = full_chunks_buffer_readback` (sized to ~2M entries),
+   `blocks_cpu = full_blocks_buffer_readback` (sized to whatever the
+   cursor reports), and `voxels_cpu = full_voxels_buffer_readback`. After
+   the snapshot, the brush write path's `set_voxels_batch:1054-1059`
+   resize-and-write at spatial offsets either lands within the snapshot's
+   existing buffer (no resize needed) or grows it past the snapshot
+   (which is fine — same lazy-extend semantics as pre-fix). The brush's
+   spatial writes update both the GPU (via the W2 dispatch) and the CPU
+   mirror in lockstep. The snapshot only fires ONCE, so it doesn't
+   overwrite subsequent brush writes.
+
+5. **`brush_aabb` + `brush_chunk_aabb` (already widened for streaming)
+   composes with the `ray_traversal` widening.** The brush AABB returns
+   the brush's affected voxel range. With `ray_traversal` returning a
+   hit, the brush fires at the hit's `world_pos`; `brush_aabb` then
+   computes the affected voxels. Under streaming the AABB clamp is
+   skipped (lines 65-66 of `tools.rs`) — so any hit world_pos is
+   acceptable. No interaction concerns.
+
+6. **The SSoT lift doesn't break any test.** The 9 call sites are
+   semantically `bool`s in branches; renaming the predicate doesn't
+   change behaviour. Verify by running `cargo test --workspace --lib`
+   after lifting.
+
+7. **`get_voxel_type` taking `Option<&Residency>` doesn't break the
+   tests in `editor::tools::tests`.** All existing test calls pass
+   `None` for residency (verified at `tools.rs:371, 395, 419, 449, 471,
+   485, 503, 512, 528, 568, 573, 589`). Tests continue to exercise the
+   non-streaming branch.
+

@@ -25,7 +25,7 @@
 
 use bevy::math::{IVec3, Vec3};
 
-use crate::streaming::Residency;
+use crate::streaming::{is_streaming, Residency};
 use crate::voxel::{VoxelTypeId, CELL_DIM};
 use crate::world::data::WorldData;
 
@@ -51,7 +51,7 @@ fn brush_aabb(
     radius: f32,
     residency: Option<&Residency>,
 ) -> (IVec3, IVec3) {
-    let streaming = residency.is_some_and(|r| r.window.capacity() > 1);
+    let streaming = is_streaming(residency);
     let lo = IVec3::new(
         (pos.x - radius).floor() as i32,
         (pos.y - radius).floor() as i32,
@@ -92,7 +92,7 @@ fn brush_chunk_aabb(
     radius: f32,
     residency: Option<&Residency>,
 ) -> (IVec3, IVec3) {
-    let streaming = residency.is_some_and(|r| r.window.capacity() > 1);
+    let streaming = is_streaming(residency);
     let lo = IVec3::new(
         ((pos.x - radius) / CHUNK_VOXELS as f32).floor() as i32,
         ((pos.y - radius) / CHUNK_VOXELS as f32).floor() as i32,
@@ -194,8 +194,17 @@ pub fn paint_brush(
                 let d = (voxel.as_vec3() + Vec3::splat(0.5)) - pos;
                 if d.length_squared() < r2 {
                     // Paint: replace only existing non-empty voxels.
+                    //
+                    // streaming-edit-mousepaint Phase 2 — route through
+                    // `get_voxel_type_with_residency` so the streaming
+                    // chunk-index resolution + bounds widening apply.
+                    // Without this, Paint silently emitted zero edits on
+                    // streaming because the flat pass-through chunk_idx
+                    // formula in the non-streaming `get_voxel_type`
+                    // returned None on every voxel (the streaming CPU
+                    // mirror is sparse-and-spatial, not flat).
                     if world_data
-                        .get_voxel_type(voxel)
+                        .get_voxel_type_with_residency(voxel, residency)
                         .is_some_and(|t| t != VoxelTypeId::EMPTY)
                     {
                         edits.push((voxel, ty));

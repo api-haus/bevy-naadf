@@ -35,7 +35,7 @@
 
 use bevy::prelude::*;
 
-use crate::streaming::Residency;
+use crate::streaming::{is_streaming, streaming_residency, Residency};
 use crate::voxel::{VoxelType, VoxelTypeId, CELL_DIM};
 
 /// An inclusive integer AABB in voxel coordinates — the world's geometry
@@ -243,8 +243,8 @@ impl WorldData {
             return;
         }
         let p = [pos.x as u32, pos.y as u32, pos.z as u32];
-        let is_streaming = residency.is_some_and(|r| r.window.capacity() > 1);
-        if !is_streaming {
+        let is_streaming_active = is_streaming(residency);
+        if !is_streaming_active {
             let sx = self.size_in_chunks.x * CELL_DIM as u32 * CELL_DIM as u32;
             let sy = self.size_in_chunks.y * CELL_DIM as u32 * CELL_DIM as u32;
             let sz = self.size_in_chunks.z * CELL_DIM as u32 * CELL_DIM as u32;
@@ -267,7 +267,7 @@ impl WorldData {
         // Flat chunk_idx for CPU mirror reads on the non-streaming legacy
         // path. Under streaming this is unused; the spatial pointer is
         // derived by `process_edit_batch` via the resolver below.
-        let chunk_idx_flat = if is_streaming {
+        let chunk_idx_flat = if is_streaming_active {
             usize::MAX
         } else {
             let idx = (chunk[0]
@@ -293,7 +293,7 @@ impl WorldData {
         // closure resolver routes the streaming page-table lookup OR the
         // non-streaming pass-through flat formula.
         let size_in_chunks = self.size_in_chunks;
-        let streaming = residency.filter(|r| r.window.capacity() > 1);
+        let streaming = streaming_residency(residency);
         let batch = if let Some(r) = streaming {
             let window_ref = &r.window;
             crate::aadf::edit::process_edit_batch(&window, &[(chunk, 0)], |p| {
@@ -448,24 +448,46 @@ impl WorldData {
         ray_dir: Vec3,
         residency: Option<&Residency>,
     ) -> Option<RayHit> {
+        // streaming-edit-mousepaint Phase 2 — under streaming
+        // `size_in_chunks` describes the WINDOW, not the world; the world
+        // is effectively infinite from the ray's POV (the camera roams via
+        // residency origin shifts). The bounds widening here mirrors the
+        // template established for the brush write path at
+        // `set_voxels_batch:786-799 + 847-870` and the brush AABB helpers
+        // at `editor::tools::brush_aabb / brush_chunk_aabb` —
+        // `if !streaming { clamp to world extent }`; otherwise the DDA
+        // step relies on `streaming_chunk_index`'s page-fault `None`
+        // return as the "left the resident window" signal.
+        let streaming_active = is_streaming(residency);
         // size_in_voxels = size_in_chunks * 16. CELL_DIM = 4, so 16 voxels/chunk axis.
         let size_v = (self.size_in_chunks * (CELL_DIM as u32 * CELL_DIM as u32)).as_vec3();
         if size_v.x == 0.0 || size_v.y == 0.0 || size_v.z == 0.0 {
             return None;
         }
         // C# WorldData.cs:399 — bounding box [(0.1), size_in_voxels - (0.1)].
-        let world_min = Vec3::splat(0.1);
-        let world_max = size_v - Vec3::splat(0.1);
-
-        // C# WorldData.cs:399-404 — if origin is outside AABB AND the ray hits
-        // it, advance start_pos by the entry distance.
+        //
+        // streaming-edit-mousepaint Phase 2 — under streaming this AABB
+        // represents the WINDOW, not the world; the AABB-entry test would
+        // short-circuit `ray_traversal -> None` whenever the camera roams
+        // outside the spawn window (the farlands case). Skip the entry
+        // test under streaming.
         let mut start_pos = ray_origin;
-        let world_bb_dist = ray_aabb_entry_distance(ray_origin, ray_dir, world_min, world_max);
-        if !aabb_contains_point(world_min, world_max, ray_origin) {
-            let dist = world_bb_dist?;
-            start_pos += ray_dir * dist;
-        }
-        let world_bb_dist_or_zero = world_bb_dist.unwrap_or(0.0);
+        let world_bb_dist_or_zero = if streaming_active {
+            // Streaming: skip world-AABB entry — the DDA's per-step
+            // streaming_chunk_index page-fault is the "outside the
+            // resident window" gate.
+            0.0
+        } else {
+            let world_min = Vec3::splat(0.1);
+            let world_max = size_v - Vec3::splat(0.1);
+            let world_bb_dist =
+                ray_aabb_entry_distance(ray_origin, ray_dir, world_min, world_max);
+            if !aabb_contains_point(world_min, world_max, ray_origin) {
+                let dist = world_bb_dist?;
+                start_pos += ray_dir * dist;
+            }
+            world_bb_dist.unwrap_or(0.0)
+        };
 
         // C# WorldData.cs:406-410 — DDA setup. `1e-10` matches C#.
         let inv_ray_dir_abs = Vec3::new(
@@ -499,13 +521,26 @@ impl WorldData {
             let cur_cell = cur_cell_v.as_ivec3();
 
             // Bounds check — C# WorldData.cs:424.
-            if cur_cell.x < 0
-                || cur_cell.y < 0
-                || cur_cell.z < 0
-                || cur_cell.x >= sx
-                || cur_cell.y >= sy
-                || cur_cell.z >= sz
-            {
+            //
+            // streaming-edit-mousepaint Phase 2 — under streaming
+            // `(sx, sy, sz)` describes the WINDOW edge, not the world
+            // edge. Skip the upper-edge check; the per-step
+            // streaming_chunk_index page-fault below catches "stepped
+            // outside the resident window". The lower bound (`< 0`) check
+            // stays: world coords cannot go negative even under streaming
+            // — segments at world-y < 0 are out of bounds by construction
+            // per Y-pinned residency origin (`02-design.md` § A.3).
+            let oob = if streaming_active {
+                cur_cell.x < 0 || cur_cell.y < 0 || cur_cell.z < 0
+            } else {
+                cur_cell.x < 0
+                    || cur_cell.y < 0
+                    || cur_cell.z < 0
+                    || cur_cell.x >= sx
+                    || cur_cell.y >= sy
+                    || cur_cell.z >= sz
+            };
+            if oob {
                 return None;
             }
 
@@ -521,9 +556,7 @@ impl WorldData {
             // pass-through formula (which is what the legacy mirror is
             // indexed by).
             let chunk_pos_u32 = [chunk_pos.x as u32, chunk_pos.y as u32, chunk_pos.z as u32];
-            let streaming_window = residency
-                .filter(|r| r.window.capacity() > 1)
-                .map(|r| &r.window);
+            let streaming_window = streaming_residency(residency).map(|r| &r.window);
             let chunk_idx: usize = match streaming_window {
                 Some(window) => {
                     match crate::streaming::chunk_index::streaming_chunk_index(
@@ -660,19 +693,70 @@ impl WorldData {
     /// bounds, `Some(VoxelTypeId::EMPTY)` for empty voxels, `Some(ty)` for
     /// full voxels. Companion to `ray_traversal` — the brushes use this in the
     /// per-voxel non-empty check (`Paint.cs:75`).
+    ///
+    /// **Non-streaming presets only.** For streaming presets, use
+    /// [`Self::get_voxel_type_streaming`] which routes the chunk-index
+    /// through the page-table — the flat pass-through formula below
+    /// returns `None` on every voxel under streaming because the streaming
+    /// CPU mirror is sparse-and-spatial (not flat).
     pub fn get_voxel_type(&self, pos: IVec3) -> Option<VoxelTypeId> {
+        self.get_voxel_type_with_residency(pos, None)
+    }
+
+    /// streaming-edit-mousepaint Phase 2 — `residency`-aware companion to
+    /// [`Self::get_voxel_type`]. Under streaming routes the chunk-index
+    /// through `streaming_chunk_index` and skips the world-extent bounds
+    /// check (the streaming world is effectively infinite from the
+    /// reader's POV — the resident window slides via residency origin
+    /// shifts). Without this, `paint_brush:197-202`'s per-voxel
+    /// `get_voxel_type` check returned None on every voxel under
+    /// streaming (the world-extent check at `pos >= size_v` and the flat
+    /// `chunk_idx >= chunks_cpu.len()` check both fired), so Paint
+    /// silently emitted zero edits on streaming.
+    ///
+    /// Pass `None` for `residency` on non-streaming presets (equivalent
+    /// to calling [`Self::get_voxel_type`] directly).
+    pub fn get_voxel_type_with_residency(
+        &self,
+        pos: IVec3,
+        residency: Option<&Residency>,
+    ) -> Option<VoxelTypeId> {
         if pos.x < 0 || pos.y < 0 || pos.z < 0 {
             return None;
         }
+        let streaming_active = is_streaming(residency);
         let size_v = self.size_in_chunks * (CELL_DIM as u32 * CELL_DIM as u32);
-        if pos.x >= size_v.x as i32 || pos.y >= size_v.y as i32 || pos.z >= size_v.z as i32 {
+        if !streaming_active
+            && (pos.x >= size_v.x as i32
+                || pos.y >= size_v.y as i32
+                || pos.z >= size_v.z as i32)
+        {
             return None;
         }
         let chunk_pos = IVec3::new(pos.x / 16, pos.y / 16, pos.z / 16);
-        let chunk_idx = (chunk_pos.x
-            + chunk_pos.y * self.size_in_chunks.x as i32
-            + chunk_pos.z * self.size_in_chunks.x as i32 * self.size_in_chunks.y as i32)
-            as usize;
+        let chunk_pos_u32 = [chunk_pos.x as u32, chunk_pos.y as u32, chunk_pos.z as u32];
+        // Same chunk_idx derivation shape as `ray_traversal:524-543` —
+        // streaming routes through the page-table, non-streaming uses the
+        // flat pass-through formula.
+        let streaming_window = streaming_residency(residency).map(|r| &r.window);
+        let chunk_idx: usize = match streaming_window {
+            Some(window) => {
+                match crate::streaming::chunk_index::streaming_chunk_index(
+                    chunk_pos_u32,
+                    window,
+                    self.size_in_chunks,
+                ) {
+                    Some(idx) if idx != crate::streaming::chunk_index::EMPTY_SLOT_IDX => {
+                        idx as usize
+                    }
+                    _ => return None,
+                }
+            }
+            None => (chunk_pos.x
+                + chunk_pos.y * self.size_in_chunks.x as i32
+                + chunk_pos.z * self.size_in_chunks.x as i32 * self.size_in_chunks.y as i32)
+                as usize,
+        };
         if chunk_idx >= self.chunks_cpu.len() {
             return None;
         }
@@ -786,7 +870,7 @@ impl WorldData {
         // describes the WINDOW, not the world; streaming edits beyond the
         // window are dropped downstream via the streaming_chunk_index
         // page-fault).
-        let is_streaming = residency.is_some_and(|r| r.window.capacity() > 1);
+        let is_streaming_active = is_streaming(residency);
         let mut by_chunk: std::collections::HashMap<[u32; 3], Vec<([u32; 3], u16)>> =
             std::collections::HashMap::new();
         for &(pos, ty) in edits {
@@ -794,7 +878,7 @@ impl WorldData {
                 continue;
             }
             let p = [pos.x as u32, pos.y as u32, pos.z as u32];
-            if !is_streaming && (p[0] >= sx_v || p[1] >= sy_v || p[2] >= sz_v) {
+            if !is_streaming_active && (p[0] >= sx_v || p[1] >= sy_v || p[2] >= sz_v) {
                 continue;
             }
             let chunk = [
@@ -844,7 +928,7 @@ impl WorldData {
             // Non-streaming validation: chunk_pos must be inside the
             // world. Streaming presets skip this (the world is
             // effectively infinite from the brush's POV).
-            if !is_streaming
+            if !is_streaming_active
                 && (chunk_pos[0] >= self.size_in_chunks.x
                     || chunk_pos[1] >= self.size_in_chunks.y
                     || chunk_pos[2] >= self.size_in_chunks.z)
@@ -854,7 +938,7 @@ impl WorldData {
             // Flat-coord chunk_idx — used only for non-streaming CPU
             // mirror reads/writes. Under streaming this value is
             // meaningless and the inner loop ignores it.
-            let chunk_idx = if is_streaming {
+            let chunk_idx = if is_streaming_active {
                 0usize
             } else {
                 (chunk_pos[0]
@@ -956,7 +1040,7 @@ impl WorldData {
         // page-table (streaming preset) OR the flat pass-through formula
         // (non-streaming). Streaming page-faults silently drop the edit.
         let size_in_chunks = self.size_in_chunks;
-        let streaming = residency.filter(|r| r.window.capacity() > 1);
+        let streaming = streaming_residency(residency);
         let mut batch = crate::aadf::edit::EditBatch::default();
         for &(chunk_pos, edit_offset) in &edited_chunks {
             let cx = chunk_pos[0];
@@ -1256,7 +1340,7 @@ impl WorldData {
         // index write at `chunks_cpu[chunk_idx_flat]`. The fix derives
         // the spatial CPU index via the same resolver.
         let size_in_chunks = self.size_in_chunks;
-        let streaming = residency.filter(|r| r.window.capacity() > 1);
+        let streaming = streaming_residency(residency);
         let mut batch = crate::aadf::edit::EditBatch::default();
         for &(chunk_pos, ty_opt) in chunks {
             // Non-streaming bounds check: chunk_pos must be inside the
@@ -1426,7 +1510,7 @@ impl WorldData {
         // R26 spatial-pointer derivation per design § 3.3 — same closure-
         // resolver pattern as `set_voxel`.
         let size_in_chunks = self.size_in_chunks;
-        let streaming = residency.filter(|r| r.window.capacity() > 1);
+        let streaming = streaming_residency(residency);
         let mut batch = if let Some(r) = streaming {
             let window_ref = &r.window;
             crate::aadf::edit::process_edit_batch(&edit_data, &edited_chunks, |p| {

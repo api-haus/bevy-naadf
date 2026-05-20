@@ -1129,6 +1129,31 @@ pub fn e2e_driver(
                     // `apply_mouse_pick_and_capture_result` Update
                     // system (`streaming_mouse_pick.rs`) which observes
                     // OasisApplyEdit on this same tick.
+                    //
+                    // streaming-edit-mousepaint Phase 2 — wait for the
+                    // streaming CPU mirror snapshot to land before
+                    // advancing past OasisApplyEdit. The snapshot
+                    // populates `chunks_cpu` from the GPU at
+                    // cold-start-complete; pre-snapshot the mouse-pick
+                    // would hit `chunk_idx >= chunks_cpu.len()` and
+                    // return `None`. The gate's own Update system also
+                    // gates on `!chunks_cpu.is_empty()`, but the driver
+                    // here advances the phase on the same tick — so
+                    // without this driver-side gate the mouse-pick
+                    // Update system observes only one OasisApplyEdit
+                    // tick (the one before the snapshot lands).
+                    let cold_start_ok = residency
+                        .as_deref()
+                        .map(|r| r.is_cold_start_complete())
+                        .unwrap_or(false);
+                    if !cold_start_ok || wd.chunks_cpu.is_empty() {
+                        // Snapshot not ready — hold in OasisApplyEdit;
+                        // the mouse-pick Update system also bails this
+                        // tick. Subsequent ticks revisit; once the
+                        // snapshot lands, both this branch and the
+                        // mouse-pick Update system advance.
+                        return;
+                    }
                     let _ = &mut wd;
                 } else if streaming_window_mode {
                     // streaming-world Phase 2 — instead of applying a brush

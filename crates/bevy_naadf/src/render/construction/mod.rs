@@ -280,6 +280,35 @@ pub struct ConstructionGpu {
     /// `docs/orchestrate/streaming-world/03i-impl-dirty-segments-bounds.md`.
     pub streaming_bounds_dirty: bool,
 
+    /// streaming-edit-mousepaint Phase 2 (`docs/orchestrate/streaming-edit-
+    /// mousepaint/02-debug.md`) — `true` once the streaming GPU→CPU
+    /// snapshot has populated `WorldData::{chunks,blocks,voxels}_cpu`
+    /// from the GPU buffers. One-shot per app lifetime; flipped by
+    /// [`populate_streaming_cpu_mirror_from_gpu`] (extract-schedule
+    /// system) on the first frame after
+    /// `StreamingExtractRender::cold_start_complete` flips true.
+    ///
+    /// Why we need this: under streaming the CPU mirror is sparse — only
+    /// chunks the brush has touched are populated (and even then, only at
+    /// the spatial offsets via `set_chunks_uniform_batch:1300-1307` and
+    /// `set_voxels_batch:1054-1059, 1129-1140`). Every other chunk of
+    /// resident terrain lives only on the GPU. `ray_traversal`'s
+    /// `chunk_idx >= self.chunks_cpu.len()` check therefore fires on
+    /// every ray-pick over unedited terrain → `apply_edit_tool`'s
+    /// mouse-pick returns `last_hover_hit = None` → every LMB click
+    /// silently no-ops. This snapshot system copies the GPU buffers back
+    /// to the CPU mirror at the same spatial layout, so `ray_traversal`
+    /// can descend through the world's chunk/block/voxel hierarchy on
+    /// streaming presets too.
+    ///
+    /// **One-shot at cold-start-complete.** The user's roaming-camera
+    /// case (clicking on a freshly-admitted segment that wasn't part of
+    /// the cold-start window) is NOT covered — a follow-up orchestration
+    /// would extend this to per-admission incremental readback. For the
+    /// universal-symptom fix (spawn-area mouse-pick) the one-shot is
+    /// sufficient.
+    pub streaming_cpu_mirror_populated: bool,
+
     /// streaming-world Phase 2.10
     /// (`docs/orchestrate/streaming-world/03l-diagnosis-hitch-and-view-distance.md`
     /// punch-list item 3) — one-shot latch for the W3 regime-1 seed
@@ -1146,6 +1175,195 @@ pub fn populate_cpu_mirror_from_gpu_producer(
         cursor[0],
         voxels_u32_count,
         cursor[1],
+        chunks_extent.x,
+        chunks_extent.y,
+        chunks_extent.z,
+    );
+}
+
+/// streaming-edit-mousepaint Phase 2 (`docs/orchestrate/streaming-edit-
+/// mousepaint/02-debug.md`) — one-shot GPU→CPU readback that populates the
+/// main-world `WorldData::{chunks,blocks,voxels}_cpu` from the streaming
+/// GPU buffers (`WorldGpu::chunks_buffer`, `WorldGpu::blocks`,
+/// `WorldGpu::voxels`) on the first frame after the streaming preset's
+/// cold-start completes.
+///
+/// **Why.** `install_procedural_streaming_world` (`voxel/grid.rs:164-180`)
+/// constructs a `WorldData` with empty CPU mirror buffers. The streaming
+/// noise/chunk_calc/bounds dispatch chain populates the GPU buffers; the
+/// existing `populate_cpu_mirror_from_gpu_producer` early-returns on
+/// streaming at line 1017-1036 (it gates on `ModelDataRender`, which the
+/// streaming install path does NOT insert). So the CPU mirror stays empty
+/// even after every slot in the streaming window has dispatched.
+///
+/// The editor's `WorldData::ray_traversal` (used by mouse-pick) reads the
+/// CPU mirror at the same spatial layout the GPU uses (`slot *
+/// CHUNKS_PER_SLOT + chunk_in_seg_idx`). With an empty mirror, every
+/// ray-pick over unedited streaming terrain hits the
+/// `chunk_idx >= self.chunks_cpu.len()` bounds check and returns `None`.
+/// The editor then treats `last_hover_hit = None` as "no hover" and
+/// silently no-ops every LMB click. This system fixes that by copying the
+/// GPU state back to the CPU mirror at cold-start-complete.
+///
+/// **One-shot per app lifetime.** Gated on
+/// `StreamingExtractRender::streaming_mode_active = true` AND
+/// `StreamingExtractRender::cold_start_complete = true` AND
+/// `ConstructionGpu::streaming_cpu_mirror_populated = false`. The
+/// readback uses `device.poll()` synchronously; for the streaming
+/// preset's window-sized buffers the total cost is ~30-50 ms (16.7 MiB
+/// chunks + however much blocks/voxels the cursor pair reports).
+///
+/// **Coverage limitation.** This snapshot is taken ONCE at cold-start-
+/// complete. Subsequent segment admissions (when the camera roams) do
+/// NOT trigger a re-snapshot; clicks over those freshly-admitted
+/// segments will still miss (the spatial-slot they map to may still
+/// have stale CPU mirror data from an evicted prior bind). The spawn-
+/// area case (the user's universal symptom) is covered. A follow-up
+/// orchestration would extend to per-admission incremental readback.
+///
+/// **Sequenced AFTER `extract_world_changes`** in the extract schedule
+/// so any drained edits land in the GPU dispatch before the readback
+/// captures the post-edit state. In practice on a cold-start frame
+/// there are no edits to drain — the latch fires before any user input
+/// has reached the editor.
+pub fn populate_streaming_cpu_mirror_from_gpu(
+    main_world: ResMut<bevy::render::MainWorld>,
+    mut gpu: Option<ResMut<ConstructionGpu>>,
+    world_gpu: Option<Res<crate::render::prepare::WorldGpu>>,
+    streaming_extract: Option<Res<crate::streaming::StreamingExtractRender>>,
+    render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
+) {
+    use bevy::render::render_resource::{MapMode, PollType};
+
+    let Some(gpu) = gpu.as_mut() else { return; };
+    if gpu.streaming_cpu_mirror_populated {
+        return;
+    }
+    let Some(streaming_extract) = streaming_extract else { return; };
+    if !streaming_extract.streaming_mode_active {
+        return;
+    }
+    if !streaming_extract.cold_start_complete {
+        return;
+    }
+    let Some(world_gpu) = world_gpu else { return; };
+
+    // Helper — copy `count` u32s starting at offset 0 from `src` back to a
+    // mapped staging buffer, return the contents. Mirror of
+    // `populate_cpu_mirror_from_gpu_producer`'s `readback_u32` closure;
+    // factored separately because the streaming branch has its own
+    // diagnostic logging + sizing.
+    let readback_u32 = |src: &Buffer, u32_count: u64, label: &str| -> Vec<u32> {
+        if u32_count == 0 {
+            return Vec::new();
+        }
+        let size = u32_count * 4;
+        let staging = render_device.create_buffer(&BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = render_device.create_command_encoder(&CommandEncoderDescriptor {
+            label: Some(label),
+        });
+        enc.copy_buffer_to_buffer(src, 0, &staging, 0, size);
+        render_queue.submit([enc.finish()]);
+        let slice = staging.slice(..);
+        slice.map_async(MapMode::Read, |r| r.unwrap());
+        render_device.poll(PollType::wait_indefinitely()).unwrap();
+        let data = slice.get_mapped_range();
+        let out: Vec<u32> = bytemuck::cast_slice(&data).to_vec();
+        drop(data);
+        staging.unmap();
+        out
+    };
+
+    // Sizing under streaming differs from non-streaming:
+    // - **Non-streaming**: blocks/voxels grow incrementally via the GPU
+    //   atomic `block_voxel_count` cursor; readback is sized from the
+    //   cursor pair. (See `populate_cpu_mirror_from_gpu_producer:1071-1081`.)
+    // - **Streaming**: the GPU writes blocks/voxels at deterministic
+    //   R26 spatial offsets (`chunk_idx_spatial * VOXEL_U32S_PER_CHUNK_BUDGETED
+    //   + block_pos_flat * VOXEL_U32S_PER_BLOCK`); the cursors are NOT bumped
+    //   by `chunk_calc.wgsl` on the streaming path. Readback is sized from
+    //   the `GrowableBuffer::capacity()` of the buffers themselves —
+    //   any spatial slot in `[0, total_slots * VOXEL_U32S_PER_SLOT_BUDGETED)`
+    //   may have been written.
+    //
+    // Cost: ~16.7 MiB chunks + 512 MiB blocks + 512 MiB voxels ≈ 1 GiB total.
+    // One-shot at cold-start completion — accepted cost per Phase 2 design.
+    let chunks_extent = world_gpu.chunks_size_in_chunks;
+    let chunk_count = (chunks_extent.x * chunks_extent.y * chunks_extent.z) as u64;
+    let chunks_pair_count_u32 = chunk_count * 2;
+    let chunks_pairs = readback_u32(
+        &world_gpu.chunks_buffer,
+        chunks_pair_count_u32,
+        "streaming_mousepick_cpu_mirror_chunks_readback",
+    );
+    if chunks_pairs.len() as u64 != chunks_pair_count_u32 {
+        bevy::log::warn!(
+            "streaming-edit-mousepaint snapshot: chunks_buffer read size mismatch \
+             (got {} u32s, expected {})",
+            chunks_pairs.len(),
+            chunks_pair_count_u32,
+        );
+        return;
+    }
+    let mut chunks_cpu: Vec<u32> = Vec::with_capacity(chunk_count as usize);
+    for i in 0..chunk_count as usize {
+        chunks_cpu.push(chunks_pairs[i * 2]);
+    }
+
+    // Read blocks + voxels sized to the full allocated capacity (streaming
+    // R26 spatial addressing — see comment above).
+    let blocks_u32_count = world_gpu.blocks.capacity();
+    let voxels_u32_count = world_gpu.voxels.capacity();
+    let blocks_cpu = readback_u32(
+        world_gpu.blocks.buffer(),
+        blocks_u32_count,
+        "streaming_mousepick_cpu_mirror_blocks_readback",
+    );
+    let voxels_cpu = readback_u32(
+        world_gpu.voxels.buffer(),
+        voxels_u32_count,
+        "streaming_mousepick_cpu_mirror_voxels_readback",
+    );
+
+    // 4) Mutate the main-world `WorldData` via `MainWorld` — Bevy-sanctioned
+    //    pattern (see `extract_world_changes` for precedent).
+    let main_world: &mut bevy::ecs::world::World = &mut **main_world.into_inner();
+    let Some(mut world_data) =
+        main_world.get_resource_mut::<crate::world::data::WorldData>()
+    else {
+        bevy::log::warn!(
+            "streaming-edit-mousepaint snapshot: main-world WorldData not present; \
+             retry next frame",
+        );
+        return;
+    };
+
+    let chunks_len = chunks_cpu.len();
+    let blocks_len = blocks_cpu.len();
+    let voxels_len = voxels_cpu.len();
+    world_data.chunks_cpu = chunks_cpu;
+    world_data.blocks_cpu = blocks_cpu;
+    world_data.voxels_cpu = voxels_cpu;
+    drop(world_data);
+
+    gpu.streaming_cpu_mirror_populated = true;
+    bevy::log::info!(
+        "streaming-edit-mousepaint snapshot — streaming CPU mirror populated \
+         from GPU buffers: chunks_cpu.len() = {}, blocks_cpu.len() = {}, \
+         voxels_cpu.len() = {} (blocks_capacity={}, voxels_capacity={}, \
+         chunks_extent={}×{}×{}). ray_traversal can now resolve hits on \
+         resident streaming terrain.",
+        chunks_len,
+        blocks_len,
+        voxels_len,
+        blocks_u32_count,
+        voxels_u32_count,
         chunks_extent.x,
         chunks_extent.y,
         chunks_extent.z,
@@ -4193,9 +4411,21 @@ impl Plugin for ConstructionPlugin {
             // CPU-side editor raycaster has data to traverse. One-shot,
             // gated by `gpu_producer_has_run && !cpu_mirror_populated`;
             // no-op on every other frame.
+            //
+            // streaming-edit-mousepaint Phase 2 — adds
+            // `populate_streaming_cpu_mirror_from_gpu` for the streaming
+            // preset's analogue. The non-streaming variant short-circuits
+            // on streaming (no `ModelDataRender`) so its early-return
+            // path leaves `chunks_cpu/blocks_cpu/voxels_cpu` empty; the
+            // streaming variant fills the gap on the first frame after
+            // cold-start completes.
             .add_systems(
                 ExtractSchedule,
-                (extract_world_changes, populate_cpu_mirror_from_gpu_producer),
+                (
+                    extract_world_changes,
+                    populate_cpu_mirror_from_gpu_producer,
+                    populate_streaming_cpu_mirror_from_gpu,
+                ),
             );
     }
 }
