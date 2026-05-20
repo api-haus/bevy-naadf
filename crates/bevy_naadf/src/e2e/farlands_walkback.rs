@@ -105,37 +105,18 @@ pub const FARLANDS_DISTANCES: &[i64] = &[
 /// the predicate holding OR the budget elapsing; lifting the budget to
 /// 1800 ticks (matching `FARLANDS_SETTLE_MAX_TICKS`) makes the
 /// predicate-driven exit the typical path and keeps the budget as a
-/// fail-safe.
-///
-/// **farlands-precision Phase 18 (cold-start reset)**
-/// (`docs/orchestrate/farlands-precision/19-coldstart-reset-impl.md`):
-/// bumped to 3600 ticks. Under the per-distance reset, EACH distance's
-/// `InitialWarmup` runs a full cold-start race (the prior behaviour was
-/// trivial settle on warm state, 4 ticks). Empirical measurement (v1
-/// reset run with 1800-tick budget) shows CPU settle (`unfulfilled == 0`)
-/// lands at residency-frame ~1800 due to producer cold-start early-
-/// return guards during the first ~120 frames (pipeline compile,
-/// WorldGpu allocate, bind group build). 3600 ticks gives a 2× safety
-/// margin; ~60 s wall-clock at 60 fps; still well below the gate's
-/// outer 900 s timeout (4 distances × ~120 s).
-pub const FARLANDS_WARMUP_TICKS: u32 = 3600;
+/// fail-safe. ~30 s wall-clock at 60 fps; well below the gate's outer 600s
+/// timeout.
+pub const FARLANDS_WARMUP_TICKS: u32 = 1800;
 
 /// Bounded drain budget for each `Screenshot::primary_window()` to deliver
 /// (mirrors `oasis_edit_visual::OASIS_DRAIN_FRAMES`).
 pub const FARLANDS_DRAIN_TICKS: u32 = 16;
 
-/// Per-settle wall-clock-equivalent budget in frames. If the residency
-/// can't reach unfulfilled = 0 within this, we capture whatever we have
-/// and proceed.
-///
-/// **farlands-precision Phase 18 (cold-start reset)**
-/// (`docs/orchestrate/farlands-precision/19-coldstart-reset-impl.md`):
-/// bumped from 1800 to 3600 ticks for the same reason as
-/// `FARLANDS_WARMUP_TICKS` — teleport-far / teleport-back triggers a
-/// fresh cold-start race (evict all 512, re-bind 512); producer's
-/// early-return guards stretch CPU-settle to ~1800 frames. 3600
-/// ticks = 2× safety margin.
-pub const FARLANDS_SETTLE_MAX_TICKS: u32 = 3600;
+/// Per-settle wall-clock-equivalent budget in frames. ~30 s at 60 fps. If
+/// the residency can't reach unfulfilled = 0 within this, we capture
+/// whatever we have and proceed.
+pub const FARLANDS_SETTLE_MAX_TICKS: u32 = 1800;
 
 /// Consecutive ticks where the settle predicate (unfulfilled == 0 AND
 /// admissions_this_frame empty) must hold for the segment to count as
@@ -143,31 +124,6 @@ pub const FARLANDS_SETTLE_MAX_TICKS: u32 = 3600;
 /// the residency_driver is deterministic so once the predicate holds it
 /// holds.
 pub const FARLANDS_SETTLE_STABLE_TICKS: u32 = 4;
-
-/// **farlands-precision Phase 18 (cold-start reset)**
-/// (`docs/orchestrate/farlands-precision/19-coldstart-reset-impl.md`):
-/// extra ticks to wait AFTER `settle_predicate_holds()` returns true for
-/// `FARLANDS_SETTLE_STABLE_TICKS` consecutive ticks BEFORE transitioning to
-/// the capture sub-phase. The settle predicate is CPU-side bookkeeping
-/// (`unfulfilled == 0`, queues empty, ACK queue empty) — all four
-/// conditions can hold while the most-recently-submitted GPU encoder is
-/// still executing. This delay gives the GPU pipeline time to drain so
-/// the captured framebuffer reflects fully-converged chunks_buffer +
-/// bounds-chain state.
-///
-/// **Sizing rationale**: iteration 1 used 16 ticks; the dist-50000/01
-/// capture still showed in-flight half-noise. The W3 background bounds
-/// chain (`02e-design-phase-2-12.md` § B; `streaming-world Phase 2.11`)
-/// re-converges over "~30 frames at one bound size per round" after a
-/// full-world reseed — covers the natural cold-start origin shift. Plus
-/// TAA history needs ~8-32 frames to stabilize against the reset
-/// (CAMERA_HISTORY_DEPTH = 128, but typical convergence is much
-/// shorter at a fixed camera pose). 64 ticks gives 2× margin over the
-/// W3 chain envelope.
-///
-/// At 60fps that's ~1 s wall-clock per distance — negligible against
-/// the gate's outer timeout (4 distances × ~120 s budget).
-pub const FARLANDS_POST_SETTLE_CAPTURE_DELAY_TICKS: u32 = 64;
 
 /// Sub-directory under `target/e2e-screenshots/` for this gate's output.
 pub const FARLANDS_DIR: &str = "farlands-walkback";
@@ -296,30 +252,6 @@ pub struct FarlandsState {
     /// True once the FarlandsState has been initialised (apply_defaults
     /// reset the latches). Prevents double-driving.
     pub initialised: bool,
-    /// **farlands-precision Phase 18 (cold-start reset)**
-    /// (`docs/orchestrate/farlands-precision/19-coldstart-reset-impl.md`):
-    /// one-shot flag set by the `AdvanceDistance` arm; consumed by the
-    /// `InitialWarmup` entry on its very next tick to reset
-    /// `Residency` + cross-world `PENDING_*` queues + `CameraHistory`
-    /// BEFORE the settle predicate gets re-evaluated. Forces every
-    /// non-first distance to experience the same cold-start race that
-    /// dist-50000 sees on app boot (per `18-coldstart-determinism.md` Q5
-    /// recommended fix shape option A).
-    pub pending_reset: bool,
-    /// **farlands-precision Phase 18 (cold-start reset)** —
-    /// post-settle GPU-drain countdown. Set to
-    /// [`FARLANDS_POST_SETTLE_CAPTURE_DELAY_TICKS`] when the
-    /// `InitialWarmup` settle predicate has held for
-    /// [`FARLANDS_SETTLE_STABLE_TICKS`] consecutive ticks; decremented
-    /// each subsequent tick until 0, at which point we transition to
-    /// `SettleAtSpawn`. This isolates the GPU-completion-drain delay
-    /// from the settle_stable_ticks counter (which would otherwise reset
-    /// on any single tick where the predicate failed).
-    ///
-    /// 0 means "no delay armed yet" — the InitialWarmup tick is still in
-    /// the settle-detection phase. Non-zero means "settle has fired;
-    /// counting down GPU-drain ticks".
-    pub post_settle_delay_ticks: u32,
 }
 
 impl Default for FarlandsState {
@@ -333,8 +265,6 @@ impl Default for FarlandsState {
             achieved_far_pos: None,
             notes: Vec::new(),
             initialised: false,
-            pending_reset: false,
-            post_settle_delay_ticks: 0,
         }
     }
 }
@@ -495,8 +425,7 @@ pub fn farlands_walkback_driver(
     mut outcome: ResMut<crate::e2e::driver::E2eOutcome>,
     mut screenshot: ResMut<E2eScreenshot>,
     mut abs_pos: Option<ResMut<CameraAbsolutePosition>>,
-    mut residency: Option<ResMut<crate::streaming::Residency>>,
-    mut camera_history: Option<ResMut<crate::render::taa::CameraHistory>>,
+    residency: Option<Res<crate::streaming::Residency>>,
     mut commands: Commands,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -515,8 +444,6 @@ pub fn farlands_walkback_driver(
         state.sub_phase = FarlandsSubPhase::InitialWarmup;
         state.sub_ticks = 0;
         state.settle_stable_ticks = 0;
-        state.post_settle_delay_ticks = 0;
-        state.pending_reset = false;
         state.notes.clear();
         // Park the standard driver — we own the run loop now.
         e2e_state.phase = crate::e2e::driver::E2ePhase::Done;
@@ -534,8 +461,8 @@ pub fn farlands_walkback_driver(
     // the time and is no longer a meaningful "no work pending" signal.
     // The queue depth + ACK depth are the v2 analogues — both 0
     // means no in-flight dispatch work.
-    let settle_predicate_holds = |res_opt: Option<&crate::streaming::Residency>| -> bool {
-        let Some(res) = res_opt else { return false; };
+    let settle_predicate_holds = || -> bool {
+        let Some(res) = residency.as_deref() else { return false; };
         let diag = res.diagnostics();
         diag.camera_window_segments_unfulfilled == 0
             && res.admissions_this_frame.is_empty()
@@ -549,116 +476,21 @@ pub fn farlands_walkback_driver(
 
     match state.sub_phase {
         FarlandsSubPhase::InitialWarmup => {
-            // **farlands-precision Phase 18 (cold-start reset)** — first
-            // tick after `AdvanceDistance` set `pending_reset = true`.
-            // Reset `Residency` + cross-world `PENDING_*` queues +
-            // `CameraHistory` so this distance's `InitialWarmup` sees a
-            // truly cold residency rather than the warm state inherited
-            // from the prior distance's `SettleAtSpawnBack`. Then
-            // SHORT-CIRCUIT this tick — let the residency_driver run on
-            // the NEXT frame against the reset state (its `last_camera_seg
-            // = None` triggers first-tick init → 512 admissions queued).
-            // See `19-coldstart-reset-impl.md` § Design.
-            if state.pending_reset {
-                state.pending_reset = false;
-                if let Some(ref mut res) = residency {
-                    res.reset_to_initial();
-                }
-                crate::streaming::reset_streaming_world_queues();
-                // **farlands-precision Phase 18 iteration 2** — DO NOT
-                // reset `CameraHistory`. Iteration 1 reset it and observed
-                // a regression: dist-50000000's `01-spawn-initial` showed
-                // a structurally-different scene from dist-500000 / 5000000
-                // (anti-correlated SSIM, -0.02). The TAA history ring's
-                // existing `rebase_for_origin_shift` hook (from
-                // taa-hash-world-identity Phase O) handles camera
-                // origin-shift adjustments naturally — full zeroing on
-                // each distance leaves the ring populated with garbage
-                // (identity matrices, zero positions) until ~CAMERA_
-                // HISTORY_DEPTH=128 frames of accumulation overwrite all
-                // slots. For long-running multi-distance runs the
-                // accumulated noise crosses captures.
-                //
-                // The Residency reset + cross-world queue flush is the
-                // load-bearing change; TAA history is left to evolve
-                // naturally (the `rebase` hook + the per-frame ring
-                // overwrite at `taa_index` converge it over the
-                // post-settle delay).
-                let _ = &mut camera_history;
-                let dist = current_distance(&state);
-                println!(
-                    "e2e_render --gate farlands-walkback: dist-{} \
-                     InitialWarmup ENTRY — reset Residency + PENDING_* \
-                     queues (true cold-start per \
-                     `18-coldstart-determinism.md`).",
-                    dist,
-                );
-                // Reset gate-local progress counters so the settle wait
-                // starts fresh.
-                state.sub_ticks = 0;
-                state.settle_stable_ticks = 0;
-                state.post_settle_delay_ticks = 0;
-                return;
-            }
-
             // Wait for the cold-start drain to converge. Two exit
-            // conditions:
-            // (a) Normal path: settle predicate holds for N stable ticks
-            //     → arm post-settle GPU-drain delay → decrement to 0 →
-            //     transition. Budget elapsing during the active delay
-            //     does NOT short-circuit (CPU settle succeeded; we MUST
-            //     wait for GPU drain).
-            // (b) Pre-settle budget escape: FARLANDS_WARMUP_TICKS elapses
-            //     before the settle predicate ever fired
-            //     (`post_settle_delay_ticks == 0` && `settle_stable_ticks
-            //     < FARLANDS_SETTLE_STABLE_TICKS`). Proceeds with
-            //     state-as-is. This was the pre-Phase-18 behaviour;
-            //     preserved as a fail-safe.
-            //
-            // The post-settle delay (Phase 18 fix) gives the GPU pipeline
-            // time to drain after the CPU-side settle predicate fires.
-            // The predicate measures CPU bookkeeping (unfulfilled == 0,
-            // queues empty, ACKs drained) — all four can hold while the
-            // last-submitted compute encoder is still executing on the
-            // GPU. Without this delay, dist-50000's `01-spawn-initial`
-            // captures the in-flight chunks_buffer half-noise field
-            // (per `18-coldstart-determinism.md` § Q3).
-            let delay_active_before = state.post_settle_delay_ticks > 0;
-            if delay_active_before {
-                // Settle has already fired; we're in the GPU-drain
-                // countdown. Decrement; transition when 0.
-                state.post_settle_delay_ticks =
-                    state.post_settle_delay_ticks.saturating_sub(1);
-            } else if settle_predicate_holds(residency.as_deref()) {
+            // conditions: (a) the settle predicate holds for N stable
+            // ticks, OR (b) the FARLANDS_WARMUP_TICKS budget elapses
+            // (proceed regardless — capture state-as-is).
+            if settle_predicate_holds() {
                 state.settle_stable_ticks =
                     state.settle_stable_ticks.saturating_add(1);
             } else {
                 state.settle_stable_ticks = 0;
             }
-            // Arm the post-settle delay once stable_ticks reaches the
-            // threshold (one-shot — the `delay_active_before` short-
-            // circuit prevents re-arming during the active countdown).
-            let stable_just_reached = !delay_active_before
-                && state.settle_stable_ticks >= FARLANDS_SETTLE_STABLE_TICKS;
-            if stable_just_reached {
-                state.post_settle_delay_ticks =
-                    FARLANDS_POST_SETTLE_CAPTURE_DELAY_TICKS;
-            }
-            // Exit conditions:
-            // - Delay completed: settle held + delay counted down to 0.
-            // - Settle held + delay is 0 because const is 0 (compile-
-            //   time check; if FARLANDS_POST_SETTLE_CAPTURE_DELAY_TICKS
-            //   were ever set to 0, fire immediately).
-            // - Budget exit: only fires if we're NOT in active settle/
-            //   delay (i.e. the cold-start never CPU-settled in budget).
-            let settle_fired =
+            let stable_done =
                 state.settle_stable_ticks >= FARLANDS_SETTLE_STABLE_TICKS;
-            let delay_complete =
-                settle_fired && state.post_settle_delay_ticks == 0;
-            let budget_done = state.sub_ticks >= FARLANDS_WARMUP_TICKS
-                && !settle_fired;
-            if delay_complete || budget_done {
-                if budget_done {
+            let budget_done = state.sub_ticks >= FARLANDS_WARMUP_TICKS;
+            if stable_done || budget_done {
+                if !stable_done {
                     let stable = state.settle_stable_ticks;
                     state.notes.push(format!(
                         "InitialWarmup: budget {} ticks elapsed before settle \
@@ -668,16 +500,12 @@ pub fn farlands_walkback_driver(
                 }
                 println!(
                     "e2e_render --gate farlands-walkback: InitialWarmup done \
-                     (sub_ticks={}, stable={}, post_settle_delay_remaining={}); \
-                     entering distance sweep.",
-                    state.sub_ticks,
-                    state.settle_stable_ticks,
-                    state.post_settle_delay_ticks,
+                     (sub_ticks={}, stable={}); entering distance sweep.",
+                    state.sub_ticks, state.settle_stable_ticks,
                 );
                 state.sub_phase = FarlandsSubPhase::SettleAtSpawn;
                 state.sub_ticks = 0;
                 state.settle_stable_ticks = 0;
-                state.post_settle_delay_ticks = 0;
             }
         }
         FarlandsSubPhase::SettleAtSpawn => {
@@ -685,7 +513,7 @@ pub fn farlands_walkback_driver(
             // already settled after InitialWarmup; for subsequent indices
             // we just teleported back from far. Same predicate, same
             // budget.
-            if settle_predicate_holds(residency.as_deref()) {
+            if settle_predicate_holds() {
                 state.settle_stable_ticks =
                     state.settle_stable_ticks.saturating_add(1);
             } else {
@@ -765,38 +593,17 @@ pub fn farlands_walkback_driver(
             state.settle_stable_ticks = 0;
         }
         FarlandsSubPhase::SettleAtFar => {
-            // **farlands-precision Phase 18 (cold-start reset)** — same
-            // settle+post-settle-delay shape as `InitialWarmup`. The
-            // teleport-far evicts all 512 slots and re-binds the new
-            // window's segments, triggering a full cold-start race
-            // against the residency. CPU settle (`unfulfilled==0`,
-            // queues empty) precedes GPU completion; the
-            // `FARLANDS_POST_SETTLE_CAPTURE_DELAY_TICKS` delay drains
-            // the GPU pipeline before capture.
-            let delay_active_before = state.post_settle_delay_ticks > 0;
-            if delay_active_before {
-                state.post_settle_delay_ticks =
-                    state.post_settle_delay_ticks.saturating_sub(1);
-            } else if settle_predicate_holds(residency.as_deref()) {
+            if settle_predicate_holds() {
                 state.settle_stable_ticks =
                     state.settle_stable_ticks.saturating_add(1);
             } else {
                 state.settle_stable_ticks = 0;
             }
-            let stable_just_reached = !delay_active_before
-                && state.settle_stable_ticks >= FARLANDS_SETTLE_STABLE_TICKS;
-            if stable_just_reached {
-                state.post_settle_delay_ticks =
-                    FARLANDS_POST_SETTLE_CAPTURE_DELAY_TICKS;
-            }
-            let settle_fired =
+            let stable_done =
                 state.settle_stable_ticks >= FARLANDS_SETTLE_STABLE_TICKS;
-            let delay_complete =
-                settle_fired && state.post_settle_delay_ticks == 0;
-            let budget_done =
-                state.sub_ticks >= FARLANDS_SETTLE_MAX_TICKS && !settle_fired;
-            if delay_complete || budget_done {
-                if budget_done {
+            let budget_done = state.sub_ticks >= FARLANDS_SETTLE_MAX_TICKS;
+            if stable_done || budget_done {
+                if !stable_done {
                     let dist = current_distance(&state);
                     let stable = state.settle_stable_ticks;
                     state.notes.push(format!(
@@ -809,7 +616,6 @@ pub fn farlands_walkback_driver(
                 state.sub_phase = FarlandsSubPhase::ShootFar;
                 state.sub_ticks = 0;
                 state.settle_stable_ticks = 0;
-                state.post_settle_delay_ticks = 0;
             }
         }
         FarlandsSubPhase::ShootFar => {
@@ -858,36 +664,17 @@ pub fn farlands_walkback_driver(
             state.settle_stable_ticks = 0;
         }
         FarlandsSubPhase::SettleAtSpawnBack => {
-            // **farlands-precision Phase 18 (cold-start reset)** — same
-            // settle+post-settle-delay shape as `SettleAtFar` /
-            // `InitialWarmup`. The teleport-back evicts all far-window
-            // slots and re-binds the spawn window, triggering another
-            // full cold-start. The delay drains GPU work before the
-            // `03-spawn-after-walkback` capture.
-            let delay_active_before = state.post_settle_delay_ticks > 0;
-            if delay_active_before {
-                state.post_settle_delay_ticks =
-                    state.post_settle_delay_ticks.saturating_sub(1);
-            } else if settle_predicate_holds(residency.as_deref()) {
+            if settle_predicate_holds() {
                 state.settle_stable_ticks =
                     state.settle_stable_ticks.saturating_add(1);
             } else {
                 state.settle_stable_ticks = 0;
             }
-            let stable_just_reached = !delay_active_before
-                && state.settle_stable_ticks >= FARLANDS_SETTLE_STABLE_TICKS;
-            if stable_just_reached {
-                state.post_settle_delay_ticks =
-                    FARLANDS_POST_SETTLE_CAPTURE_DELAY_TICKS;
-            }
-            let settle_fired =
+            let stable_done =
                 state.settle_stable_ticks >= FARLANDS_SETTLE_STABLE_TICKS;
-            let delay_complete =
-                settle_fired && state.post_settle_delay_ticks == 0;
-            let budget_done =
-                state.sub_ticks >= FARLANDS_SETTLE_MAX_TICKS && !settle_fired;
-            if delay_complete || budget_done {
-                if budget_done {
+            let budget_done = state.sub_ticks >= FARLANDS_SETTLE_MAX_TICKS;
+            if stable_done || budget_done {
+                if !stable_done {
                     let dist = current_distance(&state);
                     let stable = state.settle_stable_ticks;
                     state.notes.push(format!(
@@ -900,7 +687,6 @@ pub fn farlands_walkback_driver(
                 state.sub_phase = FarlandsSubPhase::ShootSpawnAfter;
                 state.sub_ticks = 0;
                 state.settle_stable_ticks = 0;
-                state.post_settle_delay_ticks = 0;
             }
         }
         FarlandsSubPhase::ShootSpawnAfter => {
@@ -946,28 +732,10 @@ pub fn farlands_walkback_driver(
                 // the init block. Predicate-driven exit
                 // (`settle_stable_ticks >= 4` OR `sub_ticks >=
                 // FARLANDS_WARMUP_TICKS`) terminates; no infinite loop.
-                //
-                // **farlands-precision Phase 18 (cold-start reset)**
-                // (`docs/orchestrate/farlands-precision/19-coldstart-reset-impl.md`):
-                // re-entering `InitialWarmup` alone is a NO-OP semantic
-                // — the prior distance's `SettleAtSpawnBack` left the
-                // residency fully warm, so the settle predicate fires
-                // immediately and `InitialWarmup` exits in 4 stable ticks
-                // (per `18-coldstart-determinism.md` § Q4). To force a
-                // TRUE cold-start per distance, set the one-shot
-                // `pending_reset` flag here; the `InitialWarmup` entry
-                // arm reads it next tick and resets `Residency` +
-                // cross-world `PENDING_*` queues + `CameraHistory`. Then
-                // the cold-start race fires for real — every distance
-                // experiences the same GPU-pipeline-warmup cadence and
-                // their `01-spawn-initial` captures become directly
-                // SSIM-comparable.
                 state.sub_phase = FarlandsSubPhase::InitialWarmup;
-                state.pending_reset = true;
             }
             state.sub_ticks = 0;
             state.settle_stable_ticks = 0;
-            state.post_settle_delay_ticks = 0;
         }
         FarlandsSubPhase::AllDone => {
             // Capture-phase final report.

@@ -746,51 +746,6 @@ pub fn pending_dispatch_ack_count() -> usize {
     }
 }
 
-/// farlands-precision Phase 18
-/// (`docs/orchestrate/farlands-precision/19-coldstart-reset-impl.md`) —
-/// drain ALL THREE cross-world streaming queues to empty. Used by the
-/// farlands-walkback gate at each `AdvanceDistance → InitialWarmup`
-/// transition (paired with [`super::residency::Residency::reset_to_initial`])
-/// to force a true cold-start per distance rather than inheriting the
-/// prior distance's settled state.
-///
-/// The three queues handled:
-/// - [`PENDING_ADMISSIONS`] (main → render) — main world's
-///   `residency_driver` tail-drain pushes `(slot, gen) → world_seg` entries
-///   here; the render-world producer pops up to `cap` per render frame.
-///   Stale entries from the prior distance reference slots whose
-///   indirection / generation mirrors are about to be reset; the pop-time
-///   validation would drop them anyway, but draining here is cleaner.
-/// - [`PENDING_CLEAR_ON_BIND_SLOTS`] (main → render) — slot ids whose
-///   `chunks_buffer` region needs zeroing on bind. Stale entries from the
-///   prior distance would still zero out the correct slot regions when
-///   the next residency_driver tick re-pushes them, but draining here
-///   prevents double-clears and matches the "true cold-start" semantic.
-/// - [`PENDING_DISPATCHED_ONCE_SLOTS`] (render → main) — ACK entries from
-///   the prior distance's in-flight dispatches. Critical to drain because
-///   the `apply_dispatch_acks` guard validates `(slot, gen)` against the
-///   live `WindowedSlotMap::generation_of`, and after the reset the slot
-///   has either been freed (generation match would still fail because
-///   `lookup_world` returns None) or the slot will eventually be re-bound
-///   at a higher generation. Either way these stale ACKs are noise; drop
-///   them.
-///
-/// Best-effort: lock poisoning returns silently. If the renderer is mid-
-/// dispatch the producer may push to a queue moments after this drain;
-/// the next residency_driver tick will repopulate the queues with fresh
-/// post-reset bindings, so any in-flight push is harmless.
-pub fn reset_streaming_world_queues() {
-    if let Ok(mut acc) = PENDING_CLEAR_ON_BIND_SLOTS.lock() {
-        acc.clear();
-    }
-    if let Ok(mut acc) = PENDING_DISPATCHED_ONCE_SLOTS.lock() {
-        acc.clear();
-    }
-    if let Ok(mut queue) = PENDING_ADMISSIONS.lock() {
-        queue.clear();
-    }
-}
-
 pub fn extract_streaming_state(
     mut commands: Commands,
     main_world: ResMut<bevy::render::MainWorld>,

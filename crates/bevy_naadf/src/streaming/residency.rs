@@ -151,58 +151,6 @@ impl Residency {
         }
     }
 
-    /// farlands-precision Phase 18
-    /// (`docs/orchestrate/farlands-precision/19-coldstart-reset-impl.md`) —
-    /// gate-side residency reset. Re-initialises EVERY field to its
-    /// post-`empty(max_segments_per_frame)` shape WITHOUT changing the
-    /// `max_segments_per_frame` configuration. Used by the
-    /// `farlands-walkback` gate at each `AdvanceDistance → InitialWarmup`
-    /// transition so every distance experiences the same cold-start race
-    /// (the prior behaviour: dist-50000 was the ONLY true cold-start, all
-    /// other distances inherited the prior `SettleAtSpawnBack` warm state
-    /// — per `18-coldstart-determinism.md` Q4).
-    ///
-    /// What this resets:
-    /// - `window` via [`WindowedSlotMap::reset_to_initial`] — free-list
-    ///   refilled, origin → `IVec3::ZERO`, indirection → `EMPTY_SLOT`,
-    ///   `world_to_slot` cleared.
-    /// - `admissions_this_frame` — cleared.
-    /// - `evictions_this_frame` — cleared.
-    /// - `frame_counter` — reset to 0 (the diagnostics logger's
-    ///   `frame_counter` becomes monotonic-from-reset, which is fine; the
-    ///   gate's `state.sub_ticks` is the actual per-distance progress
-    ///   counter).
-    /// - `last_camera_seg` — `None` so the next `residency_driver` tick
-    ///   triggers a fresh first-tick init (the load-bearing trigger that
-    ///   re-centres the window on the camera segment + queues 512
-    ///   admissions).
-    /// - `dispatched_once` — cleared (the cold-start race re-fills it via
-    ///   the producer's per-slot ACK push + `apply_dispatch_acks` drain).
-    /// - `clear_on_bind_queue` — cleared (any stale slot ids from the
-    ///   prior distance's binds; the queue is APPENDED to by
-    ///   `allocate_and_bind` callers, so the next residency_driver tick
-    ///   re-fills it with the fresh 512 binds).
-    ///
-    /// What this does NOT reset:
-    /// - `max_segments_per_frame` — configuration, preserved.
-    /// - `WindowedSlotMap::generations` — monotonic counter, preserved
-    ///   (the cross-world queue flush + push-time consolidation handle
-    ///   stale ACKs against the live generation mirror).
-    /// - Cross-world `PENDING_*` queues — handled separately by
-    ///   [`super::noise_dispatch::reset_streaming_world_queues`].
-    /// - GPU memory (`chunks_buffer`) — handled implicitly by the
-    ///   cold-start race's clear-on-bind path (every fresh bind queues
-    ///   the slot for the render-world clear).
-    pub fn reset_to_initial(&mut self) {
-        self.window.reset_to_initial();
-        self.admissions_this_frame.clear();
-        self.evictions_this_frame.clear();
-        self.frame_counter = 0;
-        self.last_camera_seg = None;
-        self.dispatched_once.clear();
-        self.clear_on_bind_queue.clear();
-    }
-
     /// Window total slot count.
     pub fn total_slots() -> u32 {
         WORLD_SIZE_IN_SEGMENTS.x * WORLD_SIZE_IN_SEGMENTS.y * WORLD_SIZE_IN_SEGMENTS.z
