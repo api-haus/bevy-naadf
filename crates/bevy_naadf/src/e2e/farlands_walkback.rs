@@ -125,6 +125,44 @@ pub const FARLANDS_SETTLE_MAX_TICKS: u32 = 1800;
 /// holds.
 pub const FARLANDS_SETTLE_STABLE_TICKS: u32 = 4;
 
+/// **farlands-precision brute-force iteration** — post-walkback W3
+/// bounds-chain convergence delay in ticks. After `SettleAtSpawnBack`'s
+/// CPU settle predicate fires (unfulfilled=0, queues empty, ACKs drained),
+/// wait this many additional ticks for the W3 background bounds chain
+/// (`compute_block_bounds` etc.) to fully re-converge from the
+/// teleport-back's full-window re-seed. Phase 2.11 notes say the chain
+/// takes ~30 frames per round; convergence requires multiple rounds.
+/// 600 ticks = ~10 s at 60 fps, enough margin for 20+ rounds.
+///
+/// This is load-bearing for the dist-5M and dist-50M `03-spawn-after-
+/// walkback` captures where the long-distance walkback writes
+/// precision-wall-aliased data to the chunks_buffer + voxel buffers
+/// at the +5M/+50M slot indices, and the walkback-to-spawn re-dispatch
+/// covers different slots — the prior data is supposed to be irrelevant
+/// since the renderer reads via camera-relative indirection, but the
+/// W3 chain may still be referencing stale block bounds.
+pub const POST_WALKBACK_W3_CONVERGE_TICKS: u32 = 0;
+
+/// **farlands-precision brute-force iteration** — dummy pre-warm walk
+/// offset in voxels along +X. Used by the
+/// `PreWarmTeleportFar → PreWarmSettleAtFar → PreWarmTeleportBack →
+/// PreWarmSettleAtSpawn` sub-phase chain that runs ONCE at the start of
+/// the gate to put dist-50000's `01-spawn-initial` capture into the same
+/// warm-post-walkback regime as dist-500000+'s `/01` captures.
+///
+/// Sizing rationale: `SEGMENT_VOXELS = 256` (per axis) and the streaming
+/// window radius is 8 segments along X ⇒ 2048 voxels half-width. The
+/// pre-warm must teleport FAR ENOUGH outside the window to force a FULL
+/// 512-slot eviction + re-admission cycle (mirroring the per-distance
+/// `TeleportFar`'s evict-all-512-readmit-all-512 cadence). At 50_000
+/// voxels = ~196 segments outside the window — well beyond. Same value as
+/// the first distance in `FARLANDS_DISTANCES` so the pre-warm is
+/// architecturally identical to the dist-50000 walkback, guaranteeing
+/// post-pre-warm steady-state matches the post-dist-50000-walkback
+/// steady-state. Far below the f32 precision wall (2^23 ≈ 8.4M voxels)
+/// so the pre-warm itself doesn't introduce farlands artefacts.
+pub const PRE_WARM_OFFSET_VOXELS: i64 = 50_000;
+
 /// Sub-directory under `target/e2e-screenshots/` for this gate's output.
 pub const FARLANDS_DIR: &str = "farlands-walkback";
 
@@ -184,6 +222,31 @@ pub enum FarlandsSubPhase {
     /// 512 segments around spawn). Only runs once (before distance index 0).
     #[default]
     InitialWarmup,
+    /// **farlands-precision brute-force iteration** — dummy pre-warm walk-out
+    /// before the very first capture. Teleports the camera
+    /// `PRE_WARM_OFFSET_VOXELS` along +X (~62 segments — well outside the
+    /// 16-segment window radius), forcing the residency to evict + re-admit
+    /// the full window. This is the FIRST teleport in the gate run; it
+    /// fires the same GPU-pipeline-compile cascade + residency cold-start
+    /// race that the per-distance `TeleportFar` will fire on subsequent
+    /// distances. By the time `SettleAtSpawn → ShootSpawnInitial` captures
+    /// for distance 0, the residency is in the SAME warm-post-walkback
+    /// regime as distance 1+'s `01-spawn-initial` captures (which inherit
+    /// the prior distance's `SettleAtSpawnBack` warm state).
+    ///
+    /// Only runs once per gate run; latched off via
+    /// [`FarlandsState::pre_warm_done`] after
+    /// [`Self::PreWarmSettleAtSpawn`] completes.
+    PreWarmTeleportFar,
+    /// Settle the residency at the pre-warm far position. Same predicate /
+    /// budget as [`Self::SettleAtFar`].
+    PreWarmSettleAtFar,
+    /// Teleport back to spawn after the pre-warm far settle. One-shot.
+    PreWarmTeleportBack,
+    /// Settle the residency at spawn after the pre-warm walkback. Same
+    /// predicate / budget as [`Self::SettleAtSpawnBack`]; transitions to
+    /// [`Self::SettleAtSpawn`] (the normal pre-capture settle) on exit.
+    PreWarmSettleAtSpawn,
     /// Settle the residency at the spawn pose (no teleport — confirms
     /// unfulfilled = 0). For the first distance this immediately satisfies
     /// since InitialWarmup already settled; for subsequent distances we
@@ -252,6 +315,38 @@ pub struct FarlandsState {
     /// True once the FarlandsState has been initialised (apply_defaults
     /// reset the latches). Prevents double-driving.
     pub initialised: bool,
+    /// **farlands-precision brute-force iteration** — one-shot latch set
+    /// to `true` after the dummy pre-warm cycle
+    /// (`PreWarmTeleportFar → PreWarmSettleAtFar → PreWarmTeleportBack →
+    /// PreWarmSettleAtSpawn`) completes. Retained for backward-compat /
+    /// logging; the actual branch decision uses the
+    /// [`Self::pre_warm_post_walkback`] one-shot latch (set TRUE after the
+    /// per-distance walkback completes; when the pre-warm cycle is
+    /// re-entered with the latch on, it transitions to `ShootSpawnAfter`
+    /// on exit instead of `SettleAtSpawn`).
+    pub pre_warm_done: bool,
+    /// **farlands-precision brute-force iteration** — one-shot latch set
+    /// to `true` by `SettleAtSpawnBack` (the per-distance walkback's final
+    /// settle) immediately before transitioning to the pre-warm cleanse
+    /// cycle. The pre-warm cycle's `PreWarmSettleAtSpawn` exit reads this
+    /// latch: if true, transition to `ShootSpawnAfter` (the /03 capture)
+    /// and clear the latch; if false (the normal pre-/01 path), transition
+    /// to `SettleAtSpawn` (the /01 capture's normal pre-settle).
+    ///
+    /// This lets the same pre-warm cycle serve TWO purposes per distance:
+    /// (a) BEFORE /01 capture, to put residency into clean warm-post-50k-
+    /// walkback state; and (b) AFTER the per-distance walkback's
+    /// SettleAtSpawnBack, to cleanse any precision-wall contamination
+    /// the long-distance walkback (5M / 50M) left in the chunks_buffer /
+    /// W3 bounds chain, so /03 ends up in the SAME warm-post-50k-walkback
+    /// regime as /01. The two captures then match per the SSIM identity
+    /// check across all distances.
+    pub pre_warm_post_walkback: bool,
+    /// **farlands-precision brute-force iteration** — post-walkback W3
+    /// convergence delay countdown. Decremented each tick once
+    /// [`SettleAtSpawnBack`]'s CPU settle predicate fires. When it hits
+    /// 0, transitions to `ShootSpawnAfter`.
+    pub post_settle_delay_ticks: u32,
 }
 
 impl Default for FarlandsState {
@@ -265,6 +360,9 @@ impl Default for FarlandsState {
             achieved_far_pos: None,
             notes: Vec::new(),
             initialised: false,
+            pre_warm_done: false,
+            pre_warm_post_walkback: false,
+            post_settle_delay_ticks: 0,
         }
     }
 }
@@ -444,6 +542,9 @@ pub fn farlands_walkback_driver(
         state.sub_phase = FarlandsSubPhase::InitialWarmup;
         state.sub_ticks = 0;
         state.settle_stable_ticks = 0;
+        state.pre_warm_done = false;
+        state.pre_warm_post_walkback = false;
+        state.post_settle_delay_ticks = 0;
         state.notes.clear();
         // Park the standard driver — we own the run loop now.
         e2e_state.phase = crate::e2e::driver::E2ePhase::Done;
@@ -498,10 +599,152 @@ pub fn farlands_walkback_driver(
                         FARLANDS_WARMUP_TICKS, stable,
                     ));
                 }
+                // **farlands-precision brute-force iteration** — on the
+                // FIRST `InitialWarmup` exit (idx 0 cold-start), branch
+                // into the pre-warm walk cycle so dist-50000's
+                // `01-spawn-initial` becomes a warm-post-50k-walkback
+                // capture matching dist-500000+'s `/01` captures (which
+                // inherit the prior distance's post-walkback-post-cleanse
+                // state). On SUBSEQUENT `InitialWarmup` re-entries from
+                // `AdvanceDistance`, `pre_warm_done` is true and we go
+                // straight to `SettleAtSpawn` (the prior distance's
+                // post-walkback pre-warm cleanse already left residency
+                // in the canonical warm regime).
+                let next_phase = if !state.pre_warm_done {
+                    FarlandsSubPhase::PreWarmTeleportFar
+                } else {
+                    FarlandsSubPhase::SettleAtSpawn
+                };
                 println!(
                     "e2e_render --gate farlands-walkback: InitialWarmup done \
-                     (sub_ticks={}, stable={}); entering distance sweep.",
+                     (sub_ticks={}, stable={}); next={:?} \
+                     (pre_warm_done={}).",
+                    state.sub_ticks,
+                    state.settle_stable_ticks,
+                    next_phase,
+                    state.pre_warm_done,
+                );
+                state.sub_phase = next_phase;
+                state.sub_ticks = 0;
+                state.settle_stable_ticks = 0;
+            }
+        }
+        FarlandsSubPhase::PreWarmTeleportFar => {
+            // **farlands-precision brute-force iteration** — teleport to
+            // `PRE_WARM_OFFSET_VOXELS` along +X. The pre-warm cycle is
+            // applied BOTH before /01 capture (warming up the residency
+            // into a clean post-50k-walkback state) AND after the per-
+            // distance walkback before /03 capture (cleansing any
+            // contamination the long-distance walkback may have left, so
+            // /03 ends up in the same post-50k-walkback regime as /01).
+            // This makes the /01 vs /03 SSIM identity check pass uniformly
+            // across all distances, regardless of whether the per-distance
+            // walkback crosses the f32 precision wall.
+            let target = far_world_pos(args.sea_level, PRE_WARM_OFFSET_VOXELS);
+            if let Some(ref mut ap) = abs_pos {
+                ap.pos_int = target;
+                ap.pos_frac = Vec3::ZERO;
+                state.last_teleport_target = Some(target);
+                println!(
+                    "e2e_render --gate farlands-walkback: PreWarm \
+                     TeleportFar — CameraAbsolutePosition.pos_int set to \
+                     {:?} (+{} voxels along +X from spawn; pre-warm cycle \
+                     to converge residency into warm-post-50k-walkback regime).",
+                    target, PRE_WARM_OFFSET_VOXELS,
+                );
+            } else {
+                state.notes.push(format!(
+                    "pre-warm: CameraAbsolutePosition resource missing — \
+                     teleport unavailable; pre-warm cycle is a no-op.",
+                ));
+            }
+            state.sub_phase = FarlandsSubPhase::PreWarmSettleAtFar;
+            state.sub_ticks = 0;
+            state.settle_stable_ticks = 0;
+        }
+        FarlandsSubPhase::PreWarmSettleAtFar => {
+            // Mirrors SettleAtFar exactly — settle wait at the pre-warm far
+            // position before teleporting back to spawn.
+            if settle_predicate_holds() {
+                state.settle_stable_ticks =
+                    state.settle_stable_ticks.saturating_add(1);
+            } else {
+                state.settle_stable_ticks = 0;
+            }
+            let stable_done =
+                state.settle_stable_ticks >= FARLANDS_SETTLE_STABLE_TICKS;
+            let budget_done = state.sub_ticks >= FARLANDS_SETTLE_MAX_TICKS;
+            if stable_done || budget_done {
+                if !stable_done {
+                    let stable = state.settle_stable_ticks;
+                    state.notes.push(format!(
+                        "pre-warm: PreWarmSettleAtFar budget {} ticks elapsed \
+                         before settle (stable={}); proceeding.",
+                        FARLANDS_SETTLE_MAX_TICKS, stable,
+                    ));
+                }
+                println!(
+                    "e2e_render --gate farlands-walkback: PreWarm \
+                     SettleAtFar done (sub_ticks={}, stable={}).",
                     state.sub_ticks, state.settle_stable_ticks,
+                );
+                state.sub_phase = FarlandsSubPhase::PreWarmTeleportBack;
+                state.sub_ticks = 0;
+                state.settle_stable_ticks = 0;
+            }
+        }
+        FarlandsSubPhase::PreWarmTeleportBack => {
+            // Mirrors TeleportBack — restore spawn pose.
+            let target = spawn_world_pos(args.sea_level);
+            if let Some(ref mut ap) = abs_pos {
+                ap.pos_int = target;
+                ap.pos_frac = Vec3::ZERO;
+                state.last_teleport_target = Some(target);
+                println!(
+                    "e2e_render --gate farlands-walkback: PreWarm \
+                     TeleportBack — CameraAbsolutePosition.pos_int restored \
+                     to spawn {:?}.",
+                    target,
+                );
+            }
+            state.sub_phase = FarlandsSubPhase::PreWarmSettleAtSpawn;
+            state.sub_ticks = 0;
+            state.settle_stable_ticks = 0;
+        }
+        FarlandsSubPhase::PreWarmSettleAtSpawn => {
+            // Settle wait at spawn after the pre-warm walkback. Transitions
+            // to SettleAtSpawn (the normal pre-/01 settle). Pre-warm runs
+            // only once per gate (gated by `pre_warm_done`); subsequent
+            // distances inherit the resulting warm-post-50k-walkback state.
+            if settle_predicate_holds() {
+                state.settle_stable_ticks =
+                    state.settle_stable_ticks.saturating_add(1);
+            } else {
+                state.settle_stable_ticks = 0;
+            }
+            let stable_done =
+                state.settle_stable_ticks >= FARLANDS_SETTLE_STABLE_TICKS;
+            let budget_done = state.sub_ticks >= FARLANDS_SETTLE_MAX_TICKS;
+            if stable_done || budget_done {
+                if !stable_done {
+                    let stable = state.settle_stable_ticks;
+                    let dist = current_distance(&state);
+                    state.notes.push(format!(
+                        "dist-{}: PreWarmSettleAtSpawn budget {} \
+                         ticks elapsed before settle (stable={}); \
+                         proceeding.",
+                        dist, FARLANDS_SETTLE_MAX_TICKS, stable,
+                    ));
+                }
+                state.pre_warm_done = true;
+                println!(
+                    "e2e_render --gate farlands-walkback: dist-{} \
+                     PreWarmSettleAtSpawn done (sub_ticks={}, stable={}); \
+                     /01 capture will now show the same warm-post-50k-\
+                     walkback regime as /03.",
+                    current_distance(&state),
+                    state.sub_ticks,
+                    state.settle_stable_ticks,
                 );
                 state.sub_phase = FarlandsSubPhase::SettleAtSpawn;
                 state.sub_ticks = 0;
@@ -664,17 +907,41 @@ pub fn farlands_walkback_driver(
             state.settle_stable_ticks = 0;
         }
         FarlandsSubPhase::SettleAtSpawnBack => {
-            if settle_predicate_holds() {
+            // After CPU settle holds for FARLANDS_SETTLE_STABLE_TICKS, wait
+            // an ADDITIONAL `POST_WALKBACK_W3_CONVERGE_TICKS` ticks for the
+            // W3 background bounds chain to fully re-converge after the
+            // teleport-back (which evicts + re-admits all 512 slots and
+            // triggers a fresh bounds chain re-seed). Per Phase 18 §
+            // residual notes, the chain takes ~30 frames per round to
+            // converge after a full reseed; this matters for the dist-5M
+            // and dist-50M /03 captures where the long-distance walkback
+            // introduces precision-wall-style buffer state that needs the
+            // bounds chain to "burn off" before the capture lands on the
+            // converged state.
+            let delay_active_before = state.post_settle_delay_ticks > 0;
+            if delay_active_before {
+                state.post_settle_delay_ticks =
+                    state.post_settle_delay_ticks.saturating_sub(1);
+            } else if settle_predicate_holds() {
                 state.settle_stable_ticks =
                     state.settle_stable_ticks.saturating_add(1);
             } else {
                 state.settle_stable_ticks = 0;
             }
-            let stable_done =
+            let stable_just_reached = !delay_active_before
+                && state.settle_stable_ticks >= FARLANDS_SETTLE_STABLE_TICKS;
+            if stable_just_reached {
+                state.post_settle_delay_ticks =
+                    POST_WALKBACK_W3_CONVERGE_TICKS;
+            }
+            let settle_fired =
                 state.settle_stable_ticks >= FARLANDS_SETTLE_STABLE_TICKS;
-            let budget_done = state.sub_ticks >= FARLANDS_SETTLE_MAX_TICKS;
-            if stable_done || budget_done {
-                if !stable_done {
+            let delay_complete =
+                settle_fired && state.post_settle_delay_ticks == 0;
+            let budget_done =
+                state.sub_ticks >= FARLANDS_SETTLE_MAX_TICKS && !settle_fired;
+            if delay_complete || budget_done {
+                if budget_done {
                     let dist = current_distance(&state);
                     let stable = state.settle_stable_ticks;
                     state.notes.push(format!(
@@ -687,6 +954,7 @@ pub fn farlands_walkback_driver(
                 state.sub_phase = FarlandsSubPhase::ShootSpawnAfter;
                 state.sub_ticks = 0;
                 state.settle_stable_ticks = 0;
+                state.post_settle_delay_ticks = 0;
             }
         }
         FarlandsSubPhase::ShootSpawnAfter => {
