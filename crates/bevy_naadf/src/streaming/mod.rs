@@ -59,15 +59,18 @@ pub use chunk_source::{
 };
 pub use noise_dispatch::{
     build_noise_terrain_params, build_noise_terrain_shader_src,
-    create_noise_terrain_params_buffer, extract_streaming_state,
+    create_noise_terrain_params_buffer, drain_pending_readback_slots,
+    drain_pending_snapshot_populations, extract_streaming_state,
     noise_terrain_layout_descriptor, pending_admissions_count,
     pending_clear_on_bind_count, pending_dispatch_ack_count,
-    pop_admissions_batch_generation_validated,
-    push_dispatched_once_ack, push_pending_admissions,
+    pending_readback_slots_count, pop_admissions_batch_generation_validated,
+    publish_snapshot_population, push_dispatched_once_ack,
+    push_pending_admissions, push_pending_readback,
     queue_noise_terrain_pipeline, queue_noise_terrain_pipeline_with_handle,
     seed_noise_terrain_shader, clear_streaming_bound_slots,
-    upload_window_indirection, NoiseTerrainParams, StreamingExtractRender,
-    StreamingShaderHandle, NOISE_TERRAIN_SHADER_PATH, NOISE_TERRAIN_SHADER_SRC,
+    upload_window_indirection, NoiseTerrainParams, SnapshotPopulationBatch,
+    StreamingExtractRender, StreamingShaderHandle, NOISE_TERRAIN_SHADER_PATH,
+    NOISE_TERRAIN_SHADER_SRC,
 };
 pub use residency::{
     apply_dispatch_acks, assert_vram_budget_sufficient, compute_slab_total_mib,
@@ -187,6 +190,133 @@ struct StreamingDiagnosticsLoggerState {
     warn_threshold_fired: bool,
 }
 
+// ---------------------------------------------------------------------------
+// streaming-v2 Phase 3c-tail-C — main-world snapshot drain.
+//
+// Drains `PENDING_SNAPSHOT_POPULATION` (the cross-world handoff queue the
+// render-world readback state machine writes to once a full-buffer readback
+// cycle's CPU-side Vecs have been built) and calls
+// `WorldDataSnapshot::populate_slot` for each spatial bucket the readback
+// covered. Also handles per-frame eviction: reads `Residency::
+// evictions_this_frame` BEFORE the next `residency_driver` tick clears it
+// (at `residency.rs:541`) and calls `WorldDataSnapshot::evict_slot` for each
+// evicted residency-slot index.
+//
+// Ordering (registered in `StreamingPlugin::build` below):
+// - `apply_dispatch_acks` runs FIRST (it drains
+//   `PENDING_DISPATCHED_ONCE_SLOTS` into `Residency::dispatched_once`).
+// - `apply_snapshot_populations` runs AFTER that, BEFORE `residency_driver`
+//   (so the eviction read against `Residency::evictions_this_frame` sees
+//   last frame's evictions — they haven't been cleared yet by the next
+//   driver tick).
+// - `residency_driver` runs LAST (line `:541` clears
+//   `evictions_this_frame` then re-populates from this frame's shift).
+//
+// Spatial bucket iteration: the readback batches one full-buffer payload
+// per cycle (chunks_full / blocks_full / voxels_full sized to the world's
+// full extent capped by the buffer's allocation). We iterate over all 512
+// spatial buckets (= `total_chunks / CHUNKS_PER_SLOT`) and call
+// `populate_slot(b, chunks_strip, blocks_strip, voxels_strip)` per bucket.
+// Unadmitted regions of the GPU buffer are zero (chunks cleared on bind;
+// blocks/voxels at the EMPTY-state default), which appear in the snapshot
+// as state=0=EMPTY — correct for ray traversal (rays step through empty
+// regions without hitting anything).
+// ---------------------------------------------------------------------------
+
+/// streaming-v2 Phase 3c-tail-C — main-world drain system. Pulls completed
+/// readback cycles from `PENDING_SNAPSHOT_POPULATION`, slices each into
+/// per-spatial-bucket views, and calls `WorldDataSnapshot::populate_slot`
+/// for each. Also evicts via `WorldDataSnapshot::evict_slot` based on
+/// `Residency::evictions_this_frame`.
+///
+/// Cheap when idle — single `match` on the drain Vec's len.
+pub fn apply_snapshot_populations(
+    snapshot: Option<ResMut<snapshot::WorldDataSnapshot>>,
+    residency: Option<Res<Residency>>,
+) {
+    let Some(mut snapshot) = snapshot else { return; };
+
+    // (1) Eviction handling — observe last frame's `evictions_this_frame`
+    // BEFORE the next `residency_driver` tick clears it. The eviction maps
+    // 1:1 to a residency_slot — call `evict_slot` per index. The next
+    // admission of the same residency_slot for a NEW segment will push
+    // through producer → readback → repopulate.
+    if let Some(residency) = residency.as_deref() {
+        for evicted in residency.evictions_this_frame.iter() {
+            snapshot.evict_slot(evicted.0 as usize);
+        }
+    }
+
+    // (2) Snapshot population — drain all queued batches. Multiple batches
+    // queue if cycles complete back-to-back faster than main world ticks
+    // (rare; steady-state drains 0 or 1 per tick).
+    let batches = noise_dispatch::drain_pending_snapshot_populations();
+    if batches.is_empty() {
+        return;
+    }
+    let chunks_per_bucket = crate::CHUNKS_PER_SLOT as usize;
+    let blocks_per_bucket = chunks_per_bucket * crate::BLOCKS_PER_CHUNK as usize;
+    let voxels_per_bucket = chunks_per_bucket * crate::VOXEL_U32S_PER_CHUNK_BUDGETED as usize;
+
+    let mut total_buckets_populated: usize = 0;
+    let mut total_batches: usize = 0;
+    let mut last_cycle: u32 = 0;
+    let mut last_observed: u32 = 0;
+    for batch in batches.into_iter() {
+        total_batches += 1;
+        last_cycle = batch.cycle;
+        last_observed = batch.observed_readback_slots;
+
+        let total_chunks = batch.chunks_full.len();
+        if total_chunks == 0 || !total_chunks.is_multiple_of(chunks_per_bucket) {
+            bevy::log::warn!(
+                "streaming-v2 Phase 3c-tail-C apply: batch cycle {} has \
+                 chunks_full.len() {} not aligned to CHUNKS_PER_SLOT ({}); \
+                 skipping batch.",
+                batch.cycle,
+                total_chunks,
+                chunks_per_bucket,
+            );
+            continue;
+        }
+        let buckets = total_chunks / chunks_per_bucket;
+
+        for b in 0..buckets {
+            let chunks_start = b * chunks_per_bucket;
+            let chunks_end = chunks_start + chunks_per_bucket;
+            let chunks_strip = &batch.chunks_full[chunks_start..chunks_end];
+
+            let blocks_start = b * blocks_per_bucket;
+            let blocks_end = blocks_start + blocks_per_bucket;
+            let blocks_strip = if blocks_end <= batch.blocks_full.len() {
+                Some(&batch.blocks_full[blocks_start..blocks_end])
+            } else {
+                None
+            };
+
+            let voxels_start = b * voxels_per_bucket;
+            let voxels_end = voxels_start + voxels_per_bucket;
+            let voxels_strip = if voxels_end <= batch.voxels_full.len() {
+                Some(&batch.voxels_full[voxels_start..voxels_end])
+            } else {
+                None
+            };
+
+            snapshot.populate_slot(b, chunks_strip, blocks_strip, voxels_strip);
+            total_buckets_populated += 1;
+        }
+    }
+
+    bevy::log::debug!(
+        "streaming-v2 Phase 3c-tail-C apply: drained {} batch(es), populated {} \
+         spatial buckets (last cycle={}, last observed_readback_slots={})",
+        total_batches,
+        total_buckets_populated,
+        last_cycle,
+        last_observed,
+    );
+}
+
 /// `Last`-stage system — fires after `residency_driver` (PreUpdate) has
 /// processed the frame's shifts/admissions, so `Residency::frame_counter`
 /// and `dispatched_once` are fully up to date.
@@ -304,6 +434,17 @@ impl Plugin for StreamingPlugin {
             PreUpdate,
             (
                 apply_dispatch_acks,
+                // streaming-v2 Phase 3c-tail-C — drain the cross-world
+                // snapshot-population queue + apply per-frame evictions to
+                // `WorldDataSnapshot`. Ordered AFTER `apply_dispatch_acks`
+                // (no dependency on it; just keeps PreUpdate's drain block
+                // contiguous) and BEFORE `residency_driver` (load-bearing —
+                // the eviction read against `Residency::evictions_this_frame`
+                // must see last frame's evictions before
+                // `residency_driver` clears them at the start of its tick).
+                apply_snapshot_populations
+                    .after(apply_dispatch_acks)
+                    .before(residency_driver),
                 residency_driver.after(apply_dispatch_acks),
             ),
         );
@@ -357,6 +498,18 @@ impl Plugin for StreamingPlugin {
         render_app
             .init_resource::<StreamingExtractRender>()
             .add_systems(ExtractSchedule, extract_streaming_state)
+            // streaming-v2 Phase 3c-tail-C — per-admission readback state
+            // machine. Runs every frame in `ExtractSchedule`; cheap when
+            // idle (single bool check + queue-length probe). Ordered AFTER
+            // `extract_streaming_state` so the per-frame
+            // `StreamingExtractRender::streaming_mode_active` mirror is
+            // current (the gate the state machine uses to early-return on
+            // non-streaming presets).
+            .add_systems(
+                ExtractSchedule,
+                crate::render::construction::populate_streaming_snapshot_from_gpu_producer
+                    .after(extract_streaming_state),
+            )
             // Phase 2.6 — upload the WindowedSlotMap indirection buffer
             // to the GPU each frame the streaming preset is active. Runs in
             // `Render::Queue` (after the ExtractSchedule populates

@@ -290,6 +290,35 @@ impl WorldDataSnapshot {
             + (voxel_pair_in_chunk as usize);
         self.voxels_shadow.get(idx).copied()
     }
+
+    /// streaming-v2 Phase 3c-tail-C — direct flat-index read of
+    /// `blocks_shadow`. The streaming preset's GPU producer writes blocks
+    /// sparsely via a cursor-allocated `block_base` pointer stored in each
+    /// MIXED chunk's state word. Ray traversal uses that pointer directly
+    /// (`block_base + block_pos_in_chunk`) — NOT via spatial-chunk
+    /// addressing. This helper exposes the flat read for the streaming
+    /// branch of [`crate::world::data::WorldData::ray_traversal`]'s block
+    /// descent.
+    ///
+    /// Returns `None` if `idx >= blocks_shadow.len()` (= cycle hasn't yet
+    /// populated blocks_shadow, or block_base points past the GPU buffer's
+    /// capped allocation).
+    #[inline]
+    pub fn blocks_flat(&self, idx: usize) -> Option<u32> {
+        self.blocks_shadow.get(idx).copied()
+    }
+
+    /// streaming-v2 Phase 3c-tail-C — direct flat-index read of
+    /// `voxels_shadow`. Same shape as [`Self::blocks_flat`] but for the
+    /// voxel-pair layer. The voxel descent path uses
+    /// `voxel_base_pair * 2 + voxel_pos_in_block` as the flat index.
+    ///
+    /// Returns `None` if `idx >= voxels_shadow.len()` (cycle hasn't
+    /// populated yet, or voxel_base_pair points past the GPU allocation).
+    #[inline]
+    pub fn voxels_flat(&self, idx: usize) -> Option<u32> {
+        self.voxels_shadow.get(idx).copied()
+    }
 }
 
 #[cfg(test)]

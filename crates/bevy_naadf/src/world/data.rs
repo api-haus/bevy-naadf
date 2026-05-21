@@ -491,10 +491,26 @@ impl WorldData {
                     + (block_pos_in_chunk.x
                         + block_pos_in_chunk.y * 4
                         + block_pos_in_chunk.z * 16) as usize;
-                if block_idx >= self.blocks_cpu.len() {
-                    return None;
-                }
-                cur_node = self.blocks_cpu[block_idx];
+                // streaming-v2 Phase 3c-tail-C — under streaming, the W2
+                // invariant keeps `WorldData::blocks_cpu` empty; the per-
+                // admission readback populates `WorldDataSnapshot::
+                // blocks_shadow` with the same flat layout the GPU producer
+                // writes to. `block_base` is the cursor-allocated pointer
+                // stored in the chunk's state word, valid against the same
+                // flat layout the producer + readback share. Use
+                // `blocks_flat` under streaming; fall through to
+                // `blocks_cpu` on non-streaming.
+                cur_node = if is_streaming {
+                    match snapshot.and_then(|s| s.blocks_flat(block_idx)) {
+                        Some(b) => b,
+                        None => return None,
+                    }
+                } else {
+                    if block_idx >= self.blocks_cpu.len() {
+                        return None;
+                    }
+                    self.blocks_cpu[block_idx]
+                };
                 let voxel_pos_in_block = IVec3::new(
                     cur_cell.x.rem_euclid(4),
                     cur_cell.y.rem_euclid(4),
@@ -516,10 +532,20 @@ impl WorldData {
                             + voxel_pos_in_block.y * 4
                             + voxel_pos_in_block.z * 16) as usize;
                     let pair_idx = voxel_index / 2;
-                    if pair_idx >= self.voxels_cpu.len() {
-                        return None;
-                    }
-                    let cur_voxel_pair = self.voxels_cpu[pair_idx];
+                    // streaming-v2 Phase 3c-tail-C — same shape as block
+                    // descent: route through snapshot's voxels_flat under
+                    // streaming (where voxels_cpu is empty per W2).
+                    let cur_voxel_pair = if is_streaming {
+                        match snapshot.and_then(|s| s.voxels_flat(pair_idx)) {
+                            Some(v) => v,
+                            None => return None,
+                        }
+                    } else {
+                        if pair_idx >= self.voxels_cpu.len() {
+                            return None;
+                        }
+                        self.voxels_cpu[pair_idx]
+                    };
                     let half = (cur_voxel_pair >> (16 * (voxel_index & 0x1))) & 0xFFFF;
                     // C# WorldData.cs:449-452 — bit 15 of the half-word = full flag.
                     if (half & 0x8000) != 0 {

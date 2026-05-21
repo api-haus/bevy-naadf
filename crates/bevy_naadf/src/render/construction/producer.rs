@@ -395,6 +395,12 @@ pub fn naadf_gpu_producer_node(
             // `residency.rs:502` correctly excludes the slot from re-pick.
             // OLD `mod.rs:3478`.
             crate::streaming::push_dispatched_once_ack(*slot, *slot_gen);
+            // streaming-v2 Phase 3c-tail-C — signal the per-admission readback
+            // state machine that this slot's GPU writes have been submitted.
+            // The readback's `populate_streaming_snapshot_from_gpu_producer`
+            // system drains the queue at `ExtractSchedule` and kicks off a
+            // full-buffer readback cycle once any entries land.
+            crate::streaming::push_pending_readback(*slot, *slot_gen);
             segments_dispatched += 1;
         }
 

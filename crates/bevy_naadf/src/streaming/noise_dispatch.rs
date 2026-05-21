@@ -507,6 +507,163 @@ pub static PENDING_ADMISSIONS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<(SlotIndex, u32), WorldSegmentPos>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// streaming-v2 Phase 3c-tail-C — cross-world readback signal queue.
+///
+/// The render-world `naadf_gpu_producer_node` (streaming branch) APPENDS
+/// `(slot, generation)` here AFTER each per-admission `submit` lands (after
+/// both Encoder 1 + Encoder 2 — voxel_bounds is the last per-admission submit
+/// per `04-impl-3c-tail-B.md` § 9 S8). The render-world per-admission readback
+/// state machine (`render/construction/readback.rs::
+/// populate_streaming_snapshot_from_gpu_producer`) DRAINS this queue at
+/// `ExtractSchedule` (after `extract_streaming_state`). On any non-empty drain
+/// the state machine kicks off a full-buffer GPU→CPU readback cycle (chunks
+/// + sized blocks/voxels) which, once mapped, repopulates `WorldDataSnapshot`
+/// via the main-world handoff at [`PENDING_SNAPSHOT_POPULATION`] below.
+///
+/// **Why a separate queue** (not reusing `PENDING_DISPATCHED_ONCE_SLOTS` or
+/// observing `admissions_this_frame` at extract-time):
+/// - `PENDING_DISPATCHED_ONCE_SLOTS` is drained by the main-world
+///   `apply_dispatch_acks` system PreUpdate; reading it from the render-world
+///   would race the drain.
+/// - `admissions_this_frame` is the residency_driver's per-frame output; the
+///   producer may pop a different set after revalidation
+///   (`pop_admissions_batch_generation_validated` drops stale entries). The
+///   producer's actual dispatch is the load-bearing signal — we mirror exactly
+///   what the producer dispatched.
+///
+/// **Steady-state size**: ≤ `max_segments_per_frame` entries per frame
+/// (4 by default). Cold-start: up to ~32 entries across the 8-frame admission
+/// burst, bounded by the per-frame admission cap. The readback drains all
+/// queued entries per cycle and gates fresh issue on `state == NotStarted`,
+/// so the queue auto-drains as the state machine progresses.
+pub static PENDING_READBACK_SLOTS: std::sync::Mutex<Vec<(SlotIndex, u32)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// streaming-v2 Phase 3c-tail-C — render-world → main-world snapshot
+/// population payload. The render-world readback state machine writes here
+/// once a full-buffer readback cycle's `map_async` callbacks have all fired
+/// + the CPU-side `Vec`s have been built. The main-world drain system
+/// (`streaming::apply_snapshot_populations`, registered in
+/// `StreamingPlugin::build`'s `PreUpdate`, ordered `.after(apply_dispatch_acks)
+/// .before(residency_driver)`) DRAINS this queue and calls
+/// `WorldDataSnapshot::populate_slot` for each spatial bucket the readback
+/// covered.
+///
+/// **Spatial bucket per entry** = a 4096-chunk contiguous slice of the
+/// flat-spatial `chunks` buffer. Total buckets across the world =
+/// `WORLD_SIZE_IN_CHUNKS.x * .y * .z / CHUNKS_PER_SLOT = 256*32*256 / 4096
+/// = 512`. Each readback cycle pushes one [`SnapshotPopulationBatch`] holding
+/// the full set of 512 buckets' worth of data, sized so the main-world
+/// applier can iterate them deterministically.
+///
+/// **Why drain on main world**: `WorldDataSnapshot` lives in the main world
+/// (per `voxel/grid.rs:245` install). Mutating it from the render-world
+/// requires `ResMut<MainWorld>` access; cleaner to ship the bytemuck'd vecs
+/// across the boundary and let the main-world drain own the mutation.
+///
+/// **Bounded**: at most a few payloads queue if main-world cadence drops
+/// behind render-world cadence (which is unusual since main runs first per
+/// frame). The drain runs every `PreUpdate`; steady-state queue depth is 0–1.
+pub static PENDING_SNAPSHOT_POPULATION: std::sync::Mutex<Vec<SnapshotPopulationBatch>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// streaming-v2 Phase 3c-tail-C — cross-world payload for the readback
+/// state machine's main-world handoff. One `SnapshotPopulationBatch`
+/// represents the full output of a single readback cycle (one full-buffer
+/// readback of `WorldGpu::{chunks, blocks, voxels}`), sliced into
+/// per-spatial-bucket views the main-world drain forwards to
+/// `WorldDataSnapshot::populate_slot`.
+///
+/// See [`PENDING_SNAPSHOT_POPULATION`] for the queueing pattern.
+#[derive(Debug)]
+pub struct SnapshotPopulationBatch {
+    /// Full `chunks_buffer` `.x` channel readback — `WORLD_SIZE_IN_CHUNKS.x
+    /// * .y * .z` u32s total. The chunks buffer on GPU is `array<vec2<u32>>`;
+    /// we keep only the `.x` channel (chunk state) per the W5 readback pattern
+    /// at `readback.rs:478-482`. Indexing: `chunks_full[spatial_idx]` where
+    /// `spatial_idx = z*sx*sy + y*sx + x` (the `chunk_calc.wgsl` flat-spatial
+    /// layout that the producer writes to).
+    pub chunks_full: Vec<u32>,
+    /// Sized blocks readback — `min(blocks_alloc_len_u32s, world_chunks*64)`
+    /// u32s. Sized to cover the WORLD's full block range under the streaming
+    /// preset (where `gpu_producer_enabled = true`'s `blocks_alloc_len` is
+    /// `chunk_count*64`). The producer writes block words at
+    /// `blocks[chunk_idx*64 + block_in_chunk]` so the layout matches
+    /// `WorldDataSnapshot::block_at_spatial(spatial_chunk_idx, block_in_chunk)
+    /// = blocks_full[spatial_chunk_idx*64 + block_in_chunk]`.
+    pub blocks_full: Vec<u32>,
+    /// Sized voxels readback — `min(voxels_alloc_len_u32s, world_chunks*
+    /// VOXEL_U32S_PER_CHUNK_BUDGETED)` u32s. The producer writes voxel pair
+    /// words at `voxels[(chunk_idx*64+block)*32+local_pair_idx]` so the layout
+    /// matches `WorldDataSnapshot::voxel_pair_at_spatial(spatial_chunk_idx,
+    /// pair_in_chunk) = voxels_full[spatial_chunk_idx*2048 + pair_in_chunk]`.
+    pub voxels_full: Vec<u32>,
+    /// Diagnostic — readback cycle counter (monotonically increasing). Logged
+    /// by the main-world applier so the cross-cycle ordering is visible in
+    /// the e2e gate's per-frame trace.
+    pub cycle: u32,
+    /// Diagnostic — number of (slot, generation) entries the readback
+    /// observed from `PENDING_READBACK_SLOTS` when it kicked off this cycle.
+    /// Useful for confirming "readback responds to producer pushes" without
+    /// reading the producer log directly.
+    pub observed_readback_slots: u32,
+}
+
+/// streaming-v2 Phase 3c-tail-C — producer-side push helper. Called by
+/// `naadf_gpu_producer_node`'s streaming branch AFTER both per-admission
+/// `submit` calls land (Encoder 1 + Encoder 2; voxel_bounds is the last
+/// per-admission submit). Public so the producer module can append from
+/// outside this crate.
+///
+/// Pairs with [`drain_pending_readback_slots`] — the readback state machine's
+/// drain helper called at the start of each readback cycle to snapshot the
+/// pending set + clear it atomically.
+pub fn push_pending_readback(slot: SlotIndex, generation: u32) {
+    if let Ok(mut acc) = PENDING_READBACK_SLOTS.lock() {
+        acc.push((slot, generation));
+    }
+}
+
+/// streaming-v2 Phase 3c-tail-C — readback-state-machine drain helper.
+/// Atomically returns the current queue contents + clears the queue. Called
+/// by the readback state machine when transitioning `NotStarted →
+/// CopiesIssued` to record which slots motivated the cycle (diagnostic +
+/// "should we kick off a fresh cycle?" gate).
+pub fn drain_pending_readback_slots() -> Vec<(SlotIndex, u32)> {
+    match PENDING_READBACK_SLOTS.lock() {
+        Ok(mut acc) => std::mem::take(&mut *acc),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// streaming-v2 Phase 3c-tail-C — observability surface for diagnostics. O(1)
+/// under the existing Mutex; lock poisoning returns 0 (best-effort).
+pub fn pending_readback_slots_count() -> usize {
+    match PENDING_READBACK_SLOTS.lock() {
+        Ok(acc) => acc.len(),
+        Err(_) => 0,
+    }
+}
+
+/// streaming-v2 Phase 3c-tail-C — main-world drain helper. Returns the queued
+/// `SnapshotPopulationBatch`es + clears the queue atomically. Called by
+/// `streaming::apply_snapshot_populations` in `PreUpdate`.
+pub fn drain_pending_snapshot_populations() -> Vec<SnapshotPopulationBatch> {
+    match PENDING_SNAPSHOT_POPULATION.lock() {
+        Ok(mut acc) => std::mem::take(&mut *acc),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// streaming-v2 Phase 3c-tail-C — render-world publish helper. Called by the
+/// readback state machine once a full-buffer readback cycle's CPU-side Vecs
+/// have been built. Pushes the payload onto [`PENDING_SNAPSHOT_POPULATION`].
+pub fn publish_snapshot_population(batch: SnapshotPopulationBatch) {
+    if let Ok(mut acc) = PENDING_SNAPSHOT_POPULATION.lock() {
+        acc.push(batch);
+    }
+}
+
 /// Producer-node helper: push a `(slot, generation)` pair onto
 /// `PENDING_DISPATCHED_ONCE_SLOTS` after a successful `render_queue.submit`.
 /// Public so `render/construction/mod.rs::naadf_gpu_producer_node` can call

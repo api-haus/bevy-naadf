@@ -88,8 +88,9 @@ pub use config::ConstructionConfig;
 pub use extract::{extract_world_changes, MainWorldEntities, RenderWorldEntityState};
 pub use producer::naadf_gpu_producer_node;
 pub use readback::{
-    populate_cpu_mirror_from_gpu_producer, CpuMirrorReadback, ReadbackStage,
-    READBACK_STALL_BUDGET_FRAMES,
+    populate_cpu_mirror_from_gpu_producer, populate_streaming_snapshot_from_gpu_producer,
+    CpuMirrorReadback, ReadbackStage, StreamingReadbackStage,
+    StreamingSnapshotReadback, READBACK_STALL_BUDGET_FRAMES,
 };
 pub use validation::{
     validate_edit_mode, validate_entity_handler, validate_gpu_construction,
@@ -342,6 +343,21 @@ pub struct ConstructionGpu {
     /// `RenderStartup` before any extract has fired). `None` when neither
     /// streaming nor static is active.
     pub noise_terrain_pipeline: Option<CachedComputePipelineId>,
+
+    // === streaming-v2 Phase 3c-tail-C — per-admission readback state ===========
+    /// streaming-v2 Phase 3c-tail-C — state aggregate for the per-admission
+    /// GPU→CPU readback cycle that populates `WorldDataSnapshot` from the
+    /// producer-arm's writes. SIBLING of `cpu_mirror_readback` (the W5
+    /// one-shot's aggregate); the two state machines are mutually
+    /// exclusive at runtime (streaming presets have no `ModelData` so the
+    /// W5 path's `model_data.is_some()` predicate short-circuits at
+    /// `readback.rs:158`, leaving the W5 path in
+    /// `ReadbackStage::Done` from frame 0).
+    ///
+    /// See `readback::StreamingSnapshotReadback` for the per-cycle state
+    /// machine semantics + `populate_streaming_snapshot_from_gpu_producer`
+    /// for the system body.
+    pub streaming_snapshot_readback: StreamingSnapshotReadback,
 }
 
 /// The render-world `Resource` holding every Phase-C construction-side bind
