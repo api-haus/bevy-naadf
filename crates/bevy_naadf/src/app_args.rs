@@ -180,6 +180,39 @@ pub struct AppArgs {
     /// resolution the Playwright cross-target SSIM gate compares against.
     /// See [`crate::e2e::vox_horizon_parity`].
     pub vox_horizon_native_phase: bool,
+
+    // --- streaming-v2 Phase 3b — streaming preset CLI knobs + gate flags ---
+    /// streaming-v2 Phase 3b — when `true`, dispatches the
+    /// [`crate::e2e::streaming_window`] gate (first consumer of the
+    /// dormant `e2e::gate::Gate` trait per approved divergence § 6.1).
+    /// Boots the App with `GridPreset::ProceduralStreaming` (unless the user
+    /// overrides `--grid-preset`), runs the standard driver, asserts the
+    /// streaming residency cold-started + the framebuffer carries non-trivial
+    /// terrain luminance.
+    pub streaming_window_mode: bool,
+    /// streaming-v2 Phase 3b — `GridPreset::ProceduralStreaming` noise preset
+    /// id (currently only `0 = SimpleTerrain` is wired in chunk_source).
+    pub noise_preset: u32,
+    /// streaming-v2 Phase 3b — noise seed for the streaming preset's
+    /// chunk_source (`crate::streaming::chunk_source::NoiseChunkSource::
+    /// from_seed`).
+    pub noise_seed: i32,
+    /// streaming-v2 Phase 3b — sea-level cutoff for the streaming preset's
+    /// terrain noise; voxels below `sea_level` are biased solid, above are
+    /// biased empty. Mirrors C# `WorldGenerator`'s threshold semantics.
+    pub sea_level: f32,
+    /// streaming-v2 Phase 3b — terrain amplitude (vertical scale) for the
+    /// streaming preset's noise.
+    pub terrain_amplitude: f32,
+    /// streaming-v2 Phase 3b — VRAM budget in MiB. The streaming install
+    /// path's `assert_vram_budget_sufficient` pre-flight panics with a clear
+    /// message if the chosen budget is below the streaming slab total
+    /// (chunks + blocks + voxels + indirection at full residency).
+    pub vram_budget_mib: u32,
+    /// streaming-v2 Phase 3b — max segments admitted per frame by the
+    /// residency driver. Default 4 → cold-start drains 512 slots in ~128
+    /// frames.
+    pub max_segments_per_frame: u32,
 }
 
 impl Default for AppArgs {
@@ -202,6 +235,17 @@ impl Default for AppArgs {
             vox_web_parity_skybox_phase: false,
             vox_web_parity_loaded_phase: false,
             vox_horizon_native_phase: false,
+            // streaming-v2 Phase 3b — non-streaming defaults.
+            streaming_window_mode: false,
+            noise_preset: 0,
+            noise_seed: 42,
+            sea_level: 256.0,
+            terrain_amplitude: 64.0,
+            // 4 GiB — sized comfortably above the streaming slab total for
+            // the canonical `(16, 2, 16)` residency window. The pre-flight
+            // panics if this drops below the actual slab requirement.
+            vram_budget_mib: 4096,
+            max_segments_per_frame: 4,
         }
     }
 }

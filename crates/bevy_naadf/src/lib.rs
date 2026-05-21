@@ -101,6 +101,27 @@ pub enum GridPreset {
     /// `[palette-install]` smoke-detector log distinguishes the source
     /// (`"skybox-only"` vs `"cli-empty"`).
     WebSkybox,
+    /// streaming-v2 Phase 3b — **procedural streaming world** preset.
+    ///
+    /// Installs an EMPTY [`crate::world::data::WorldData`] (W2 invariant —
+    /// CPU mirror stays empty under streaming, see
+    /// `render/construction/extract.rs:~91` docblock) + a
+    /// [`crate::streaming::Residency`] resource sized to the
+    /// `WORLD_SIZE_IN_SEGMENTS` window + a
+    /// [`crate::streaming::chunk_source::NoiseChunkSource`] driving the GPU
+    /// noise dispatch. The residency driver admits one segment per call up
+    /// to `args.max_segments_per_frame`, the GPU producer chain populates
+    /// the slot's chunks/blocks/voxels at slot-major R26 spatial addresses,
+    /// and the renderer reads through `world_data.wgsl::streaming_chunk_load`
+    /// (Phase 3a's SSoT helper).
+    ///
+    /// Payload fields:
+    /// - `noise_preset` — currently only `0 = SimpleTerrain` is wired.
+    /// - `seed` — propagated to `NoiseChunkSource::from_seed`.
+    ProceduralStreaming {
+        noise_preset: u32,
+        seed: i32,
+    },
 }
 
 // `GiSettings` lives in `settings/canonical.rs` (D7 cleanup follow-up 4); the
@@ -148,6 +169,20 @@ pub const VOXEL_U32S_PER_BLOCK: u32 = 32;
 /// non-streaming Phase-C `voxels` buffer which packs sparsely via the
 /// W1 hash-map). 64 blocks × 32 u32s = 2048.
 pub const VOXEL_U32S_PER_CHUNK_BUDGETED: u32 = BLOCKS_PER_CHUNK * VOXEL_U32S_PER_BLOCK;
+
+/// streaming-v2 Phase 3b — flat 3D-index helper used by the streaming
+/// `chunk_index` SSoT + various streaming/snapshot consumers.
+///
+/// Computes `pos.z * stride_z + pos.y * stride_y + pos.x`. `const fn` so it
+/// folds at every const-evaluable call site. Originally lived in the old
+/// `feat/streaming-world` branch's `lib.rs:330`; restored here as part of the
+/// 3b streaming module port (per `02-port-surface.md` § 7 + old branch's
+/// `docs/orchestrate/streaming-edit-w2/00-reuse-audit.md` § 1 row 2 for the
+/// ≥5 inlined sites the helper consolidates).
+#[inline]
+pub const fn flatten_index_u32(pos: [u32; 3], stride_y: u32, stride_z: u32) -> u32 {
+    pos[2] * stride_z + pos[1] * stride_y + pos[0]
+}
 
 /// The default TAA sample-ring depth — **32**, NAADF's / the paper's depth
 /// (`WorldRenderBase.cs:17`, paper §4.1 / Fig 6).

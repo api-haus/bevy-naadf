@@ -317,6 +317,16 @@ fn parse_gate_command(args: &[String]) -> BootCommand {
             run: bevy_naadf::e2e::vox_e2e::run_vox_e2e,
         };
     }
+    // streaming-v2 Phase 3b — `--streaming-window` (first Gate-trait
+    // consumer per approved divergence § 6.1). Boots the App with
+    // `GridPreset::ProceduralStreaming`; the standard driver runs the
+    // Warmup→Settle→Shoot→Drain phases against the streaming residency.
+    if args.iter().any(|a| a == "--streaming-window") {
+        return BootCommand::NamedGate {
+            gate: GateKind::StreamingWindow,
+            run: bevy_naadf::e2e::streaming_window::run_streaming_window,
+        };
+    }
     if args.iter().any(|a| a == "--entities") {
         return BootCommand::EntitiesBoot;
     }

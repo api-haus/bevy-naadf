@@ -50,6 +50,9 @@ pub enum GateKind {
     VoxGpuOracle,
     /// `--vox-web-parity` — single-capture; skybox/loaded/horizon phase.
     VoxWebParity,
+    /// streaming-v2 Phase 3b — `--streaming-window` gate (first Gate-trait
+    /// consumer per approved divergence § 6.1).
+    StreamingWindow,
 }
 
 /// Per-gate frame budget. Each gate's [`Gate::frame_budget`] returns a

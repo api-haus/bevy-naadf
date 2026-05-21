@@ -31,6 +31,9 @@ pub mod readback;
 pub mod small_edit_repro;
 pub mod small_edit_visual;
 pub mod ssim;
+// streaming-v2 Phase 3b — `--streaming-window` gate (first Gate-trait
+// consumer per approved divergence § 6.1).
+pub mod streaming_window;
 pub mod tracing_error_counter;
 pub mod vox_e2e;
 pub mod vox_gpu_construction;

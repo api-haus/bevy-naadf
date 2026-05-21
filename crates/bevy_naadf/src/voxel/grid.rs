@@ -139,7 +139,163 @@ pub fn setup_test_grid(mut commands: Commands, args: Res<AppArgs>) {
             // ordering at `lib.rs:838-842`).
             install_empty_world(&mut commands, "skybox-only");
         }
+        GridPreset::ProceduralStreaming { noise_preset, seed } => {
+            install_procedural_streaming_world(&mut commands, &args, *noise_preset, *seed);
+        }
     }
+}
+
+/// streaming-v2 Phase 3b — install a procedural-streaming world. Verbatim
+/// port (cross-references adapted) of the old `feat/streaming-world` branch's
+/// `voxel/grid.rs::install_procedural_streaming_world` at `:145-244`.
+///
+/// The `WorldData` resource is inserted **empty** at the fixed
+/// `WORLD_SIZE_IN_CHUNKS` extent (same shape as `install_empty_world` — W2
+/// invariant per Phase 3a's extract.rs docblock). The streaming residency
+/// driver + the per-frame GPU noise / chunk_calc / bounds chain populate
+/// `WorldGpu::{chunks,blocks,voxels}` lazily on GPU at slot-major R26 spatial
+/// addresses; the CPU mirror stays empty.
+///
+/// Inserts:
+/// - `WorldData` — empty at fixed extent
+/// - `VoxelTypes` — streaming palette
+/// - `NoiseChunkSource` — chunk_source for the streaming preset (drives the
+///   GPU noise dispatch)
+/// - `Residency` — sliding-window slot table
+/// - `WorldDataSnapshot` — Phase 3b empty scaffold; population is 3c's job
+///   (per `03-write-path-design.md` § 4 Option B)
+/// - `InitialCameraPose` — world-centre, sea_level + 32 up, looking +X
+/// - `CameraAbsolutePosition` (via `install_streaming_camera_position`)
+///
+/// The VRAM budget pre-flight (`assert_vram_budget_sufficient`) fires here —
+/// panics with a clear message if `args.vram_budget_mib` is below the slab
+/// total.
+fn install_procedural_streaming_world(
+    commands: &mut Commands,
+    args: &AppArgs,
+    noise_preset: u32,
+    seed: i32,
+) {
+    use crate::streaming::{
+        assert_vram_budget_sufficient, chunk_source::NoiseChunkSource, Residency,
+        WorldDataSnapshot,
+    };
+
+    // Pre-flight VRAM budget check (panics on under-budget).
+    assert_vram_budget_sufficient(args.vram_budget_mib);
+
+    // Build the palette — Phase 3b ships a single-entry "ground" palette
+    // beyond the empty placeholder; future presets will extend this.
+    let palette = build_streaming_palette();
+
+    // Empty WorldData at the fixed-world extent. The streaming driver
+    // populates the GPU buffers from noise lazily; CPU mirror stays empty
+    // per the W2 invariant (`render/construction/extract.rs:~91` docblock).
+    let mut world_data = WorldData {
+        chunks_cpu: Vec::new(),
+        blocks_cpu: Vec::new(),
+        voxels_cpu: Vec::new(),
+        size_in_chunks: WORLD_SIZE_IN_CHUNKS,
+        bounding_box: IAabb3 {
+            min: IVec3::ZERO,
+            max: IVec3::new(
+                WORLD_SIZE_IN_VOXELS.x as i32 - 1,
+                WORLD_SIZE_IN_VOXELS.y as i32 - 1,
+                WORLD_SIZE_IN_VOXELS.z as i32 - 1,
+            ),
+        },
+        pending_edits: Default::default(),
+        dense_voxel_types: Vec::new(),
+        block_hashing: crate::aadf::block_hash::BlockHashingHandler::new(),
+    };
+    world_data.seed_block_hashing();
+    commands.insert_resource(world_data);
+    commands.insert_resource(VoxelTypes { types: palette });
+
+    // Phase 3b ships one noise preset only — `0 = SimpleTerrain` per
+    // `chunk_source::default_simple_terrain_state`.
+    let chunk_source = match noise_preset {
+        0 => {
+            let mut cs = NoiseChunkSource::from_seed(seed);
+            cs.sea_level = args.sea_level;
+            cs.terrain_amplitude = args.terrain_amplitude;
+            cs
+        }
+        n => {
+            error!(
+                "streaming-v2: unknown noise_preset={n}; falling back to \
+                 SimpleTerrain (preset 0)",
+            );
+            NoiseChunkSource::from_seed(seed)
+        }
+    };
+    commands.insert_resource(chunk_source);
+
+    // Residency manager — fresh-empty; the per-frame driver populates
+    // `admissions_this_frame` on the first tick after the camera spawns.
+    commands.insert_resource(Residency::empty(args.max_segments_per_frame));
+
+    // streaming-v2 Phase 3b — empty `WorldDataSnapshot` scaffold (Option B
+    // per `03-write-path-design.md` § 4). Population is 3c's job (per-
+    // admission GPU→CPU readback into the shadow buffers); consumers in
+    // `aadf/edit.rs::build_chunk_edit_window_from_world` land in 3d.
+    let max_slots = (crate::WORLD_SIZE_IN_SEGMENTS.x
+        * crate::WORLD_SIZE_IN_SEGMENTS.y
+        * crate::WORLD_SIZE_IN_SEGMENTS.z) as usize;
+    commands.insert_resource(WorldDataSnapshot::new(max_slots));
+
+    // Camera spawn at the centre of the X/Z window per old branch's v1
+    // assumption #9. The world is `WORLD_SIZE_IN_VOXELS = (4096, 512, 4096)`
+    // voxels; centre is (2048, sea_level + 32, 2048). Look forward in +X
+    // with a slight downward angle so terrain is in view.
+    let cx = (WORLD_SIZE_IN_VOXELS.x as f32) * 0.5;
+    let cz = (WORLD_SIZE_IN_VOXELS.z as f32) * 0.5;
+    let cam_y = args.sea_level + 32.0;
+    let cam_pos = Vec3::new(cx, cam_y, cz);
+    let cam_look = Vec3::new(cx + 100.0, args.sea_level - 16.0, cz);
+    commands.insert_resource(crate::camera::InitialCameraPose(
+        Transform::from_translation(cam_pos).looking_at(cam_look, Vec3::Y),
+    ));
+
+    // Phase 2.9 fix (old branch `03j-diagnosis-camera-nudge-loop.md`) — seed
+    // the production-side absolute camera position tracker so
+    // `track_and_pin_camera` can re-pin Transform to window-local each tick
+    // (otherwise FreeCamera's additive Transform writes drift the residency
+    // origin into an endless reposition loop on the first interactive
+    // segment crossing).
+    crate::streaming::install_streaming_camera_position(commands, cam_pos);
+
+    info!(
+        "streaming-v2: ProceduralStreaming preset installed — \
+         noise_preset={noise_preset}, seed={seed}, sea_level={:.1}, \
+         terrain_amplitude={:.1}, vram_budget_mib={}, \
+         max_segments_per_frame={}; camera spawn at {:?} looking at {:?}",
+        args.sea_level,
+        args.terrain_amplitude,
+        args.vram_budget_mib,
+        args.max_segments_per_frame,
+        cam_pos,
+        cam_look,
+    );
+}
+
+/// streaming-v2 Phase 3b — streaming-preset palette. Single-entry "ground"
+/// type at index 1 (after the reserved empty at 0). Mirrors the old branch's
+/// `voxel/grid.rs::build_streaming_palette` — warm-grey diffuse for the
+/// noise-generated terrain.
+fn build_streaming_palette() -> Vec<VoxelType> {
+    vec![
+        // 0 — reserved empty placeholder.
+        VoxelType::default(),
+        // 1 — generic terrain ground: warm-grey diffuse.
+        VoxelType {
+            material_base: MaterialBase::Diffuse,
+            material_layer: MaterialLayer::None,
+            roughness: 1.0,
+            color_base: Vec3::new(0.55, 0.50, 0.45),
+            color_layered: Vec3::ZERO,
+        },
+    ]
 }
 
 /// Shared install descriptor — every `install_*` adapter computes one of

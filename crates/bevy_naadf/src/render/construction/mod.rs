@@ -301,6 +301,27 @@ pub struct ConstructionGpu {
     // (web `.vox` MUST build via the GPU pathway identical to native) are
     // load-bearing.
     pub cpu_mirror_readback: CpuMirrorReadback,
+
+    // === streaming-v2 Phase 3b — window indirection buffer ====================
+    /// streaming-v2 Phase 3b — `window_indirection` GPU storage buffer.
+    ///
+    /// Sized to `WORLD_SIZE_IN_SEGMENTS.x * y * z = 512` u32s under the
+    /// streaming preset; `None` under non-streaming. When `Some`, the buffer
+    /// is bound at `@group(0) @binding(8)` of `construction_world_layout` (and
+    /// the equivalent slot of the render-side `world_layout`) and consumed by
+    /// the WGSL `streaming_chunk_index*` SSoT helpers.
+    ///
+    /// **Coexistence with 3a's `WorldGpu::window_indirection_placeholder`:**
+    /// the placeholder (1-u32 buffer at the world bind group's binding 8)
+    /// keeps the non-streaming bind group valid. This `Option` becomes `Some`
+    /// when the streaming preset is active; `streaming::noise_dispatch::
+    /// upload_window_indirection` writes the 512-u32 indirection table here
+    /// every frame from `StreamingExtractRender::window_indirection`.
+    ///
+    /// The buffer allocation happens lazily in `prepare_construction` (or in
+    /// the streaming install path) once `Residency` is detected; non-streaming
+    /// presets leave this `None` and the placeholder takes over.
+    pub window_indirection_buffer: Option<Buffer>,
 }
 
 /// The render-world `Resource` holding every Phase-C construction-side bind
