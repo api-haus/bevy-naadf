@@ -57,6 +57,9 @@
 //   4: segment_voxel_buffer — `array<u32>` (ro storage)
 //   5: hash_map_rw     — `array<HashValueSlot>` (rw storage, atomic per-field)
 //   6: params          — `ConstructionParams` uniform
+//   7: hash_coefficients — `array<u32>` (ro storage, W1 deviation)
+//   8: window_indirection — `array<u32>` (ro storage, streaming-v2 Phase 3a;
+//                          1-u32 placeholder on non-streaming presets)
 
 struct HashValueSlot {
     voxel_pointer: atomic<u32>,
@@ -132,6 +135,50 @@ var<uniform> params: ConstructionParams;
 // `BlockHashingHandler.cs:50-55`.
 @group(0) @binding(7)
 var<storage, read> hash_coefficients: array<u32>;
+
+// streaming-v2 Phase 3a — window indirection table (see `world_change.wgsl`
+// for the full docblock). Layout-shared on `construction_world_layout`; only
+// the W2 (`world_change.wgsl`) entry points actually consult the SSoT, but
+// the binding MUST exist here so the bind-group descriptor matches across
+// every pipeline that uses this layout (`chunk_calc.wgsl` /
+// `world_change.wgsl` share `@group(0) construction_world_layout`).
+@group(0) @binding(8)
+var<storage, read> window_indirection: array<u32>;
+
+// streaming-v2 Phase 3a — translate a chunk-coord through the indirection
+// table. The W1 `chunk_calc.wgsl` pipelines run before the streaming
+// preset's residency is populated (they're invoked from the
+// `naadf_gpu_producer_node` per-segment producer chain, which writes to
+// slot-major spatial addresses directly without consulting the SSoT). The
+// helper is included here for layout uniformity; if a future regime needs
+// W1's `calc_block_from_raw_data` to consult the SSoT, this is the call site.
+fn streaming_chunk_index_cc(chunk_pos: vec3<u32>) -> u32 {
+    if (arrayLength(&window_indirection) <= 1u) {
+        return chunk_pos.x
+             + chunk_pos.y * params.size_in_chunks.x
+             + chunk_pos.z * params.size_in_chunks.x * params.size_in_chunks.y;
+    }
+    let chunks_per_seg: u32 = 16u;
+    let seg_local = vec3<u32>(
+        chunk_pos.x / chunks_per_seg,
+        chunk_pos.y / chunks_per_seg,
+        chunk_pos.z / chunks_per_seg,
+    );
+    let chunk_in_seg = vec3<u32>(
+        chunk_pos.x % chunks_per_seg,
+        chunk_pos.y % chunks_per_seg,
+        chunk_pos.z % chunks_per_seg,
+    );
+    let local_pack = seg_local.x + seg_local.y * 16u + seg_local.z * (16u * 2u);
+    let slot = window_indirection[local_pack];
+    if (slot == 0xFFFFFFFFu) {
+        return 0xFFFFFFFFu;
+    }
+    let chunk_in_seg_idx = chunk_in_seg.x
+        + chunk_in_seg.y * chunks_per_seg
+        + chunk_in_seg.z * chunks_per_seg * chunks_per_seg;
+    return slot * 4096u + chunk_in_seg_idx;
+}
 
 // ─── boundsCommon.fxh helpers (inlined per file header note) ──────────────────
 

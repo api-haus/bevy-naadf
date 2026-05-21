@@ -88,6 +88,50 @@ impl Default for RenderWorldEntityState {
 /// Phase-C wave-3 — also reads the optional [`MainWorldEntities`] and folds
 /// the per-frame `EntityHandler::update` result into
 /// [`ConstructionEvents::entity_uploads`].
+///
+/// # W2 invariant — CPU mirror stays empty under streaming
+///
+/// **streaming-v2 Phase 3a — design-canon docblock re-added per approved
+/// divergence § 6.5 of `01-context.md`.** (Origin: old branch's
+/// `render/construction/mod.rs:1017-1036`; mirror-population docblock inside
+/// `populate_cpu_mirror_from_gpu_producer`. The D-refactor decomposed
+/// `mod.rs` but did not preserve this docblock; the streaming reapply re-adds
+/// it here so the invariant is discoverable atop the extract surface that
+/// consumes `pending_edits`.)
+///
+/// Under the streaming preset (`GridPreset::ProceduralStreaming`, lands in
+/// 3b), the install path at `voxel/grid.rs::install_procedural_streaming_world`
+/// does NOT insert a `ModelDataRender` and does NOT populate
+/// `WorldData::{chunks_cpu, blocks_cpu, voxels_cpu}` from a dense voxel
+/// type stream. The CPU mirror stays **empty** under streaming — this is
+/// intentional. The streaming chunks/blocks/voxels live entirely on the GPU
+/// at slot-major R26 spatial addresses (`crate::CHUNKS_PER_SLOT` /
+/// `crate::BLOCKS_PER_CHUNK` / `crate::VOXEL_U32S_PER_CHUNK_BUDGETED`); the
+/// pre-streaming flat-vec mirror has a different addressing scheme (world-flat
+/// chunk-pos) and overloading the same `Vec<u32>` to hold both schemes would
+/// scramble reads.
+///
+/// The pre-streaming `populate_cpu_mirror_from_gpu_producer`
+/// (`render/construction/readback.rs:136`) honours this invariant via the
+/// `model_data.is_none()` early-return — under streaming there's no
+/// `ModelDataRender`, so the readback short-circuits without writing to
+/// `WorldData::*_cpu`.
+///
+/// **Option B WRITE-path resolution** (lands in 3b-3d, see
+/// `docs/orchestrate/streaming-v2/03-write-path-design.md` § 4): the streaming
+/// read+write path consults a NEW `WorldDataSnapshot` resource (sibling to
+/// `WorldData`) populated on per-admission GPU→CPU readback. The empty
+/// `WorldData::*_cpu` invariant **stays verbatim** under Option B — the
+/// snapshot is the streaming address space made explicit, not a back-door
+/// densification of the existing mirror.
+///
+/// This system itself is invariant under preset: it drains
+/// `pending_edits.batches` regardless of whether `WorldData::*_cpu` is
+/// populated or empty. The per-edit content (chunks/blocks/voxels deltas)
+/// was already computed correctly by `set_voxels_batch` against whichever
+/// source it consulted (the dense mirror for non-streaming; the snapshot
+/// under streaming). The extract path is purely a transport, not a
+/// content authority.
 pub fn extract_world_changes(
     mut commands: Commands,
     main_world: ResMut<bevy::render::MainWorld>,

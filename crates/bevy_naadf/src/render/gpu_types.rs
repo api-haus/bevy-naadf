@@ -157,8 +157,14 @@ pub const FLAG_BLIT_FINAL_COLOR: u32 = 1 << 4;
 pub struct GpuWorldMeta {
     /// World size in chunks.
     pub size_in_chunks: UVec3,
-    /// Padding to a 16-byte boundary.
-    pub _pad0: u32,
+    /// streaming-v2 Phase 3a — 1 when the streaming preset (`ProceduralStreaming`,
+    /// landing in 3b) is active; 0 otherwise. Gates the `streaming_chunk_index`
+    /// SSoT in `world_data.wgsl` between pass-through flat-coord reads (= byte-
+    /// identical to the pre-streaming path) and `window_indirection` translated
+    /// reads. Promoted from the previously-implicit `_pad0` u32 slot (offset 12,
+    /// the 16-byte alignment pad after `size_in_chunks: UVec3`). The struct
+    /// layout + total size are unchanged.
+    pub streaming_active: u32,
     /// Geometry AABB minimum, in voxels — NAADF's `boundingBoxMin` (the
     /// 0.1-voxel-inset world minimum, `WorldData.cs:477`).
     pub bounding_box_min: Vec3,

@@ -22,6 +22,7 @@ pub mod editor;
 pub mod hud;
 pub mod render;
 pub mod settings;
+pub mod streaming;
 pub mod voxel;
 pub mod window_config;
 pub mod world;
@@ -105,6 +106,48 @@ pub enum GridPreset {
 // `GiSettings` lives in `settings/canonical.rs` (D7 cleanup follow-up 4); the
 // `pub use settings::canonical::GiSettings;` re-export below preserves all
 // `crate::GiSettings` import sites.
+
+// ─── streaming-v2 Phase 3a — R26 spatial-pointer constants (SSoT) ───────────
+//
+// The streaming preset (lands in 3b under `GridPreset::ProceduralStreaming`)
+// addresses its GPU `chunks` / `blocks` / `voxels` buffers in **slot-major
+// R26 spatial layout** (per `docs/orchestrate/farlands-precision/26-*` design
+// canon). One residency slot owns one world-segment-sized region:
+//
+//   `slot_idx * CHUNKS_PER_SLOT + chunk_in_seg_idx`
+//   `slot_idx * CHUNKS_PER_SLOT * BLOCKS_PER_CHUNK + block_pos_flat`
+//   `slot_idx * CHUNKS_PER_SLOT * VOXEL_U32S_PER_CHUNK_BUDGETED
+//     + block_pos_flat * VOXEL_U32S_PER_BLOCK + voxel_pair`
+//
+// These constants are consumed by the WGSL `streaming_chunk_index*` family
+// (`world_data.wgsl`, `world_change.wgsl`, `chunk_calc.wgsl`) AND by the
+// CPU-side residency / snapshot machinery that lands in 3b / 3d. They are
+// derived from [`WORLD_GEN_SEGMENT_SIZE_IN_GROUPS`] + the C# canonical
+// `BlockSize` (4 voxels/side per block, 4 blocks/side per chunk, 4 chunks/side
+// per group) so editing the SSoT base (`world_size.rs`) propagates here
+// without manual recomputation.
+
+/// Chunks per residency slot (one slot = one world segment).
+///
+/// `WORLD_GEN_SEGMENT_SIZE_IN_GROUPS = 4` groups/segment per axis ×
+/// `4` chunks/group per axis = 16 chunks/segment per axis; cubed = 4096.
+pub const CHUNKS_PER_SLOT: u32 =
+    (WORLD_GEN_SEGMENT_SIZE_IN_GROUPS * 4) // chunks per segment per axis
+        * (WORLD_GEN_SEGMENT_SIZE_IN_GROUPS * 4)
+        * (WORLD_GEN_SEGMENT_SIZE_IN_GROUPS * 4);
+
+/// Blocks per chunk (C# canonical — 4 blocks/side × 4 × 4 = 64).
+pub const BLOCKS_PER_CHUNK: u32 = 64;
+
+/// Voxel u32-pairs per block. One block holds 64 voxels; voxels are packed two
+/// per u32 (low/high 16-bit halves), so 32 u32s per block.
+pub const VOXEL_U32S_PER_BLOCK: u32 = 32;
+
+/// Voxel u32-pairs per chunk under the streaming-preset BUDGETED layout:
+/// each block reserves `VOXEL_U32S_PER_BLOCK = 32` u32s up front (vs the
+/// non-streaming Phase-C `voxels` buffer which packs sparsely via the
+/// W1 hash-map). 64 blocks × 32 u32s = 2048.
+pub const VOXEL_U32S_PER_CHUNK_BUDGETED: u32 = BLOCKS_PER_CHUNK * VOXEL_U32S_PER_BLOCK;
 
 /// The default TAA sample-ring depth — **32**, NAADF's / the paper's depth
 /// (`WorldRenderBase.cs:17`, paper §4.1 / Fig 6).
@@ -255,6 +298,12 @@ pub fn build_app_with_args(cfg: AppConfig, args: AppArgs) -> App {
             // succeeds (same ordering as `NaadfRenderPlugin`'s
             // `init_gpu_resource::<NaadfPipelines>()`).
             render::construction::ConstructionPlugin,
+            // streaming-v2 Phase 3a — empty plugin stub. The substance lands
+            // in 3b/3c/3d (see `streaming/mod.rs` module docblock for the
+            // staging). Registered unconditionally; 3b's systems will all be
+            // gated on `Option<Res<Residency>>` so non-streaming presets
+            // remain bit-identical.
+            streaming::StreamingPlugin,
         ));
 
     // Camera plugin — owns `sync_position_split`, `update_camera_history`'s

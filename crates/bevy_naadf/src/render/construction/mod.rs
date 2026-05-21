@@ -1437,6 +1437,14 @@ pub fn prepare_construction(
                     hmap.as_entire_buffer_binding(),
                     params.as_entire_buffer_binding(),
                     coeffs.as_entire_buffer_binding(),
+                    // streaming-v2 Phase 3a — `window_indirection` placeholder.
+                    // The streaming preset (3b) rebuilds with the residency's
+                    // 512-u32 indirection table; non-streaming presets bind
+                    // the 1-u32 placeholder + the WGSL `arrayLength(...) <= 1u`
+                    // gate short-circuits to flat-coord reads.
+                    world_gpu
+                        .window_indirection_placeholder
+                        .as_entire_buffer_binding(),
                 )),
             );
             bind_groups.construction_world = Some(bg);

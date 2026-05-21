@@ -89,6 +89,14 @@ pub struct WorldGpu {
     pub entity_voxel_data_placeholder: Buffer,
     /// Phase-C wave-3 — placeholder for `entity_instances_history` (slot 7).
     pub entity_instances_history_placeholder: Buffer,
+    /// streaming-v2 Phase 3a — 1-u32 placeholder for the `window_indirection`
+    /// binding (slot 8) on every non-streaming preset (`Default` / `Vox` /
+    /// `Empty` / `WebSkybox`). The streaming preset (lands in 3b) replaces
+    /// this with the residency-owned 512-u32 indirection table. The WGSL
+    /// `streaming_chunk_index` SSoT short-circuits the read on
+    /// `arrayLength(&window_indirection) <= 1u`, so the placeholder content
+    /// is never consulted on non-streaming presets.
+    pub window_indirection_placeholder: Buffer,
 }
 
 /// The per-frame GPU resources (`03-design.md` §4.4 — render-world `FrameGpu`

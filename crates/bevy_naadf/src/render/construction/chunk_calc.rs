@@ -16,7 +16,7 @@
 //! storing them as a read-only storage buffer is the idiomatic mirror and
 //! avoids the std140 16-B-stride waste).
 //!
-//! The 8-binding layout total:
+//! The 9-binding layout total:
 //!   0: chunks_rw          storage_buffer<array<vec2<u32>>>          (W4-widened
 //!                         pair; was `texture_storage_3d<rg32uint, read_write>`
 //!                         pre-web-WebGPU migration)
@@ -27,6 +27,13 @@
 //!   5: hash_map_rw        storage_buffer<array<HashValueSlot>>
 //!   6: params             uniform<ConstructionParams>
 //!   7: hash_coefficients  storage_buffer<array<u32>>   (read-only) — W1 add
+//!   8: window_indirection storage_buffer<array<u32>>   (read-only) —
+//!                         streaming-v2 Phase 3a add. 512 u32s
+//!                         (WORLD_SIZE_IN_SEGMENTS.x*y*z) under the streaming
+//!                         preset; a 1-u32 placeholder otherwise (the WGSL
+//!                         helpers consult `arrayLength(&window_indirection)
+//!                         <= 1u` to short-circuit to the flat-coord
+//!                         read path on non-streaming presets).
 
 use std::borrow::Cow;
 use std::num::NonZeroU64;
@@ -85,6 +92,10 @@ pub fn construction_world_layout_descriptor() -> BindGroupLayoutDescriptor {
                 // params — uniform.
                 uniform_buffer_sized(false, Some(params_size)),
                 // hash_coefficients — ro storage (W1 deviation, see file doc).
+                storage_buffer_read_only_sized(false, None),
+                // window_indirection — ro storage (streaming-v2 Phase 3a).
+                // See module-level docblock for the placeholder-vs-real
+                // semantics + the WGSL `arrayLength()` runtime gate.
                 storage_buffer_read_only_sized(false, None),
             ),
         ),
