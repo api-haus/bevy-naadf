@@ -170,6 +170,23 @@ pub const VOXEL_U32S_PER_BLOCK: u32 = 32;
 /// W1 hash-map). 64 blocks × 32 u32s = 2048.
 pub const VOXEL_U32S_PER_CHUNK_BUDGETED: u32 = BLOCKS_PER_CHUNK * VOXEL_U32S_PER_BLOCK;
 
+/// Maximum number of mixed blocks per chunk that can be stored with per-block
+/// voxel content under the streaming BUDGETED layout. Per `R26 Option E`
+/// (`docs/orchestrate/farlands-precision/26-architecture-pagetable.md` Q6):
+/// each chunk reserves a fixed `VOXEL_U32S_PER_CHUNK_BUDGETED` u32s of voxel
+/// storage; each mixed block consumes `VOXEL_U32S_PER_BLOCK = 32` u32s, so
+/// the per-chunk budget admits exactly
+/// `VOXEL_U32S_PER_CHUNK_BUDGETED / VOXEL_U32S_PER_BLOCK = 64` mixed blocks
+/// (= all blocks; under the streaming-v2 NEW-branch defaults the budget is
+/// the same as the non-budgeted layout because the W1 hash-map isn't in the
+/// streaming dispatch path).
+///
+/// Consumed by Phase 3c-tail-B's per-segment voxel_bounds dispatch in the
+/// streaming producer arm (OLD `mod.rs:3445`). Ported from old branch's
+/// `lib.rs:315`.
+pub const MIXED_BLOCKS_PER_CHUNK_BUDGETED: u32 =
+    VOXEL_U32S_PER_CHUNK_BUDGETED / VOXEL_U32S_PER_BLOCK;
+
 /// streaming-v2 Phase 3b — flat 3D-index helper used by the streaming
 /// `chunk_index` SSoT + various streaming/snapshot consumers.
 ///

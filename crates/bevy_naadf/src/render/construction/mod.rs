@@ -76,7 +76,7 @@ pub mod world_change;
 use bevy::prelude::*;
 use bevy::render::render_resource::{
     BindGroup, BindGroupEntries, Buffer, BufferDescriptor, BufferUsages,
-    PipelineCache,
+    CachedComputePipelineId, PipelineCache,
 };
 use bevy::render::renderer::{RenderDevice, RenderQueue};
 use bevy::render::{Render, RenderApp, RenderSystems};
@@ -322,6 +322,26 @@ pub struct ConstructionGpu {
     /// the streaming install path) once `Residency` is detected; non-streaming
     /// presets leave this `None` and the placeholder takes over.
     pub window_indirection_buffer: Option<Buffer>,
+
+    // === streaming-v2 Phase 3c-tail-A — noise_terrain dispatch (sibling of W5) ==
+    /// streaming-v2 Phase 3c-tail-A — `NoiseTerrainParams` uniform (96 B,
+    /// `streaming/noise_dispatch.rs::NoiseTerrainParams`). One buffer,
+    /// rewritten per admitted segment via `RenderQueue::write_buffer` exactly
+    /// like the W5 `model_data_params_buffer`. Allocated lazily in
+    /// `prepare_construction` once the noise-dispatch path is active
+    /// (`streaming_mode_active` OR `static_mode_active`).
+    pub noise_terrain_params_buffer: Option<Buffer>,
+    /// streaming-v2 Phase 3c-tail-A — lazily-queued compute pipeline id for
+    /// the `noise_terrain.wgsl::fill_chunk_data_with_noise` entry point.
+    /// Queued on the first frame `streaming_extract.streaming_mode_active`
+    /// OR `streaming_extract.static_mode_active` is observed (the
+    /// inlined-source shader handle lives on the main world's
+    /// `StreamingShaderHandle` and is mirrored into the render world via
+    /// `StreamingExtractRender::noise_terrain_shader`; that handle is not
+    /// reachable from `NaadfPipelines::from_world` which runs in
+    /// `RenderStartup` before any extract has fired). `None` when neither
+    /// streaming nor static is active.
+    pub noise_terrain_pipeline: Option<CachedComputePipelineId>,
 }
 
 /// The render-world `Resource` holding every Phase-C construction-side bind
@@ -371,6 +391,15 @@ pub struct ConstructionBindGroups {
     /// 512 segments** (binding identities are stable; only the uniform
     /// contents rotate). vox-gpu-rewrite W5.2.
     pub construction_generator_model: Option<BindGroup>,
+    /// streaming-v2 Phase 3c-tail-A — `@group(0)` bind group for
+    /// `noise_terrain.wgsl::fill_chunk_data_with_noise`. 2 bindings:
+    /// `chunk_data_rw` (the shared `segment_voxel_buffer`) + `params` (the
+    /// rewritten-per-segment `noise_terrain_params_buffer`). Built once in
+    /// `prepare_construction`, reused across every per-segment admission
+    /// dispatch (binding identities stable, only the uniform contents
+    /// rotate). Consumer wiring (the actual per-admission dispatch) lands
+    /// in Phase 3c-tail-B's producer streaming arm.
+    pub construction_noise_terrain: Option<BindGroup>,
 }
 
 /// Phase-C W2 — render-world resource mirroring the per-frame edit state from
@@ -499,6 +528,17 @@ pub fn prepare_construction(
     // fires when the main-world install path inserts a `ModelData`); absent
     // on default-scene + entity-only / non-VOX runs.
     model_data: Option<Res<crate::render::extract::ModelDataRender>>,
+    // streaming-v2 Phase 3c-tail-A — render-world mirror of `Residency`'s
+    // per-frame state. Present whenever the streaming plugin's extract has
+    // fired (which happens unconditionally — the resource is inserted at
+    // plugin startup with `streaming_mode_active = false` on non-streaming
+    // presets). The noise_terrain alloc block below gates its work on
+    // `streaming_mode_active || static_mode_active`; non-streaming presets
+    // leave `streaming_extract` untouched here OR with both flags false, so
+    // the block is a no-op for them.
+    streaming_extract: Option<
+        Res<crate::streaming::noise_dispatch::StreamingExtractRender>,
+    >,
 ) {
     // W0 seam: ensure-exists for both resources, then W1..W5 fill in their
     // family's allocations + bind groups on subsequent frames (when the
@@ -1118,6 +1158,150 @@ pub fn prepare_construction(
                     )),
                 );
                 bind_groups.construction_generator_model = Some(bg);
+            }
+        }
+    }
+
+    // === streaming-v2 Phase 3c-tail-A — noise_terrain buffer + bind group ====
+    //
+    // Allocates the `segment_voxel_buffer` (when not already there — the W5
+    // block above allocates it whenever `model_data` is present, but the
+    // streaming preset has no ModelData) + the `noise_terrain_params_buffer`,
+    // then builds the `construction_noise_terrain` bind group.
+    //
+    // Slotted alongside the W5 block (same lifecycle pattern as the W5
+    // `model_data_*` allocations). `streaming_extract` is `Some` whenever the
+    // ExtractSchedule has run — its `streaming_mode_active` /
+    // `static_mode_active` flags tell us whether to actually allocate the
+    // buffers. We DO allocate even on non-streaming frames if either flag is
+    // true, gated by construction_config's gpu_construction_enabled (the
+    // noise dispatch is a GPU op).
+    //
+    // Ported from old branch's `render/construction/mod.rs:1749-1891`. The
+    // streaming arm in `naadf_gpu_producer_node` (lands in Phase 3c-tail-B)
+    // is the consumer; this block establishes the GPU resources it needs.
+    let streaming_active = streaming_extract
+        .as_deref()
+        .map(|s| s.streaming_mode_active)
+        .unwrap_or(false);
+    // Phase 2.4 — the static preset shares the noise-terrain allocations
+    // (segment_voxel_buffer, params buffer, pipeline, bind group) with the
+    // streaming preset. The dispatch loop differs (one-shot 512-segment vs
+    // per-frame admissions) but the GPU plumbing is identical.
+    let static_active = streaming_extract
+        .as_deref()
+        .map(|s| s.static_mode_active)
+        .unwrap_or(false);
+    let noise_dispatch_active = streaming_active || static_active;
+    if noise_dispatch_active && construction_config.gpu_construction_enabled {
+        // (0) Lazily queue the noise_terrain compute pipeline once the shader
+        // handle has been seeded into Assets<Shader> by the streaming
+        // plugin's startup system (see
+        // `crate::streaming::noise_dispatch::seed_noise_terrain_shader`).
+        // The handle is mirrored into the render world via the
+        // `StreamingExtractRender` extract. We pick it up the first time
+        // it's available and queue the pipeline; subsequent ticks reuse the
+        // cached ID.
+        if gpu.noise_terrain_pipeline.is_none() {
+            if let Some(handle) = streaming_extract
+                .as_deref()
+                .and_then(|s| s.noise_terrain_shader.clone())
+            {
+                let pid =
+                    crate::streaming::noise_dispatch::queue_noise_terrain_pipeline_with_handle(
+                        &pipeline_cache,
+                        pipelines.noise_terrain_layout.clone(),
+                        handle,
+                    );
+                gpu.noise_terrain_pipeline = Some(pid);
+            }
+        }
+
+        // (1) `segment_voxel_buffer` — allocate at per-segment cubic 128 MiB
+        // extent, same shape as the W5 block above. Streaming reuses this
+        // buffer across every per-segment dispatch (only one segment alive
+        // in the scratch at a time).
+        if gpu.segment_voxel_buffer.is_none() {
+            const SEGMENT_CHUNKS: u64 =
+                (crate::WORLD_GEN_SEGMENT_SIZE_IN_GROUPS as u64) * 4;
+            let size = SEGMENT_CHUNKS
+                * SEGMENT_CHUNKS
+                * SEGMENT_CHUNKS
+                * (generator_model::CHUNK_DATA_U32S as u64)
+                * 4;
+            let buf = render_device.create_buffer(&BufferDescriptor {
+                label: Some("naadf_streaming_segment_voxel_buffer"),
+                size,
+                usage: BufferUsages::STORAGE
+                    | BufferUsages::COPY_DST
+                    | BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            gpu.segment_voxel_buffer = Some(buf);
+            bind_groups.construction_world = None;
+            bind_groups.construction_noise_terrain = None;
+        }
+
+        // (2) `noise_terrain_params_buffer` — 96 B uniform, rewritten per
+        // admitted segment.
+        if gpu.noise_terrain_params_buffer.is_none() {
+            let buf = crate::streaming::noise_dispatch::create_noise_terrain_params_buffer(
+                &render_device,
+                &render_queue,
+            );
+            gpu.noise_terrain_params_buffer = Some(buf);
+            bind_groups.construction_noise_terrain = None;
+        }
+
+        // (2.5) streaming-v2 Phase 3c-tail-A —
+        // `window_indirection_buffer` (`02c-design-windowed-slot-map.md`
+        // § D). Fixed 2 KB `array<u32, 512>` table; allocated ONLY on the
+        // streaming preset (the static preset's `chunks` layout is flat
+        // absolute-coord — `streaming_active = 0` short-circuits the
+        // indirection read).
+        if streaming_active && gpu.window_indirection_buffer.is_none() {
+            const WINDOW_INDIRECTION_CAPACITY: u64 = 512;
+            let buf = render_device.create_buffer(&BufferDescriptor {
+                label: Some("naadf_streaming_window_indirection"),
+                size: WINDOW_INDIRECTION_CAPACITY * 4, // 2048 B.
+                usage: BufferUsages::STORAGE
+                    | BufferUsages::COPY_DST
+                    | BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            // Initialise to EMPTY_SLOT (0xFFFFFFFFu) — the first extract
+            // overwrites this with the live indirection table.
+            let zero: Vec<u32> =
+                vec![crate::streaming::EMPTY_SLOT; WINDOW_INDIRECTION_CAPACITY as usize];
+            render_queue.write_buffer(&buf, 0, bytemuck::cast_slice(&zero));
+            gpu.window_indirection_buffer = Some(buf);
+            // Force rebuild of every bind group that binds the indirection
+            // buffer (renderer-side world, construction_world,
+            // construction_bounds_world) so they pick up the production
+            // buffer instead of the placeholder.
+            gpu.world_bind_group_has_entities = false;
+            bind_groups.construction_world = None;
+            bind_groups.construction_bounds_world = None;
+        }
+
+        // (3) Build the noise-terrain bind group when missing AND both
+        // bindings exist.
+        if bind_groups.construction_noise_terrain.is_none() {
+            if let (Some(segv), Some(params)) = (
+                gpu.segment_voxel_buffer.as_ref(),
+                gpu.noise_terrain_params_buffer.as_ref(),
+            ) {
+                let bgl = pipeline_cache
+                    .get_bind_group_layout(&pipelines.noise_terrain_layout);
+                let bg = render_device.create_bind_group(
+                    "naadf_streaming_noise_terrain_bind_group",
+                    &bgl,
+                    &BindGroupEntries::sequential((
+                        segv.as_entire_buffer_binding(),
+                        params.as_entire_buffer_binding(),
+                    )),
+                );
+                bind_groups.construction_noise_terrain = Some(bg);
             }
         }
     }

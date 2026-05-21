@@ -345,6 +345,24 @@ pub struct NaadfPipelines {
     pub world_change_pipeline_apply_block_change: CachedComputePipelineId,
     /// W2 — `world_change.wgsl::apply_voxel_change`.
     pub world_change_pipeline_apply_voxel_change: CachedComputePipelineId,
+
+    // === streaming-v2 Phase 3c-tail-A — noise_terrain layout ================
+    /// streaming-v2 Phase 3c-tail-A — `@group(0)` layout for
+    /// `noise_terrain.wgsl::fill_chunk_data_with_noise`. 2 bindings:
+    /// `chunk_data_rw` (the shared `segment_voxel_buffer`) + `params`
+    /// (the per-segment `NoiseTerrainParams` uniform). Built by
+    /// `streaming::noise_dispatch::noise_terrain_layout_descriptor`.
+    ///
+    /// **NOTE:** the corresponding pipeline ID lives on `ConstructionGpu`
+    /// (`noise_terrain_pipeline`) because it's queued lazily in
+    /// `prepare_construction` — the inlined-source shader handle arrives
+    /// via the `StreamingExtractRender::noise_terrain_shader` extract,
+    /// which isn't reachable from `NaadfPipelines::from_world` (runs in
+    /// `RenderStartup` before any extract has fired). The lazy queue
+    /// path runs once `streaming_extract.streaming_mode_active = true`
+    /// is observed for the first time. Ported from old branch's
+    /// `ConstructionPipelines::noise_terrain_layout`.
+    pub noise_terrain_layout: BindGroupLayoutDescriptor,
 }
 
 impl FromWorld for NaadfPipelines {
@@ -1064,6 +1082,14 @@ impl FromWorld for NaadfPipelines {
                 construction_bounds_layout.clone(),
             );
 
+        // === streaming-v2 Phase 3c-tail-A — noise_terrain layout ============
+        // (Pipeline queue is deferred to `prepare_construction` per the
+        // doc-comment on `noise_terrain_layout` above — needs Assets<Shader>
+        // access via `StreamingExtractRender::noise_terrain_shader` which
+        // isn't reachable here from RenderStartup.)
+        let noise_terrain_layout =
+            crate::streaming::noise_dispatch::noise_terrain_layout_descriptor();
+
         NaadfPipelines {
             world_layout,
             frame_layout,
@@ -1125,6 +1151,7 @@ impl FromWorld for NaadfPipelines {
             world_change_pipeline_apply_chunk_change,
             world_change_pipeline_apply_block_change,
             world_change_pipeline_apply_voxel_change,
+            noise_terrain_layout,
         }
     }
 }
