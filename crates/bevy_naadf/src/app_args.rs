@@ -202,6 +202,17 @@ pub struct AppArgs {
     /// defaults overlay), with the OasisApplyEdit phase dispatching the
     /// mouse-pick instead of the oasis erase brush.
     pub streaming_mouse_pick_mode: bool,
+    /// streaming-v2 Phase 3h-gate — when `true`, dispatches the
+    /// [`crate::e2e::streaming_window_shift`] gate. Boots
+    /// `GridPreset::ProceduralStreaming`, captures frame A at the boot
+    /// residency origin, forces a `+1` segment X window-origin shift via
+    /// `WindowedSlotMap::set_origin` WITHOUT moving the camera in world
+    /// space, then captures frame B at the IDENTICAL absolute camera pose.
+    /// Any A→B pixel delta is attributable to the origin shift (zero camera
+    /// parallax) — the gate captures symptom 2 ("every reposition the world
+    /// moves forward"). Routes through a dedicated driver fast-path
+    /// (`StreamingWindowShift*` phases).
+    pub streaming_window_shift_mode: bool,
     /// streaming-v2 Phase 3b — `GridPreset::ProceduralStreaming` noise preset
     /// id (currently only `0 = SimpleTerrain` is wired in chunk_source).
     pub noise_preset: u32,
@@ -250,6 +261,7 @@ impl Default for AppArgs {
             // streaming-v2 Phase 3b — non-streaming defaults.
             streaming_window_mode: false,
             streaming_mouse_pick_mode: false,
+            streaming_window_shift_mode: false,
             noise_preset: 0,
             noise_seed: 42,
             sea_level: 256.0,

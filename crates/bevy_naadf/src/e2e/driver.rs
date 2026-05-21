@@ -35,6 +35,7 @@
 //! settled readback; a correct reprojection keeps it GI-lit.
 
 use bevy::diagnostic::DiagnosticsStore;
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
 use std::path::Path;
@@ -243,8 +244,59 @@ pub enum E2ePhase {
     /// `AppExit::Success`. If `vox_web_parity_loaded_phase` is true and the
     /// `TRACING_ERROR_COUNT` is non-zero post-warmup, the gate fails.
     VoxWebParityDrain,
+    // --- streaming-window-shift phases (streaming-v2 Phase 3h-gate —
+    // `crate::e2e::streaming_window_shift`) ---------------------------------
+    //
+    // Selected when `AppArgs.streaming_window_shift_mode == true`. The Warmup
+    // branch routes straight into StreamingWindowShiftWarmup on tick 0. The
+    // camera is left at the streaming install-time pose for the whole run —
+    // no orbit motion, no per-phase camera writes — so the camera's absolute
+    // world position is identical across capture A and capture B, and the
+    // only variable between them is the residency window origin.
+    /// Warmup at the streaming install-time pose — cold-start the residency +
+    /// converge GI / TAA on the streaming terrain before capture A.
+    StreamingWindowShiftWarmup,
+    /// Spawn `Screenshot::primary_window()` for **capture A** (boot origin).
+    StreamingWindowShiftShootA,
+    /// Drain capture A; stash into `StreamingWindowShiftState.frame_a`.
+    StreamingWindowShiftDrainA,
+    /// One-shot: the gate's `drive_streaming_window_shift` Update system fires
+    /// the forced `WindowedSlotMap::set_origin` shift at this phase tick (it
+    /// runs `.after(e2e_driver)`). The driver just advances the machinery.
+    StreamingWindowShiftDoShift,
+    /// Wait `STREAMING_WINDOW_SHIFT_POST_SHIFT_WAIT_FRAMES` ticks — clear-on-
+    /// bind drain + producer refill of admitted slots + TAA / GI re-stabilise.
+    StreamingWindowShiftWaitPostShift,
+    /// Spawn `Screenshot::primary_window()` for **capture B** (origin advanced
+    /// `+1` segment X, identical absolute camera pose).
+    StreamingWindowShiftShootB,
+    /// Drain capture B; stash into `StreamingWindowShiftState.frame_b`.
+    StreamingWindowShiftDrainB,
+    /// Run `streaming_window_shift::assert_streaming_window_shift`, save both
+    /// PNGs, write the verdict.
+    StreamingWindowShiftAssert,
     /// `AppExit` written — the winit runner is exiting; the driver no-ops.
     Done,
+}
+
+/// A `SystemParam` bundle for the single-capture / capture-pair gate state
+/// resources the driver writes only in their dedicated phase arms
+/// (`vox-gpu-oracle`, `vox-web-parity`, `streaming-window-shift`).
+///
+/// Bevy's `SystemParam` tuple impls cap at 16 entries; bundling these three
+/// `ResMut` params into one keeps [`e2e_driver`]'s parameter count under
+/// that ceiling as new gates are added. The struct fields stay
+/// `pub`-accessible so the phase arms read/write them as
+/// `late_gates.<field>.<member>` exactly as the bare `ResMut`s did.
+#[derive(SystemParam)]
+pub struct LateGateStates<'w> {
+    /// `--vox-gpu-oracle` capture stash.
+    pub vox_gpu_oracle: ResMut<'w, super::vox_gpu_oracle::VoxGpuOracleState>,
+    /// `--vox-web-parity` capture stash.
+    pub vox_web_parity: ResMut<'w, super::vox_web_parity::VoxWebParityState>,
+    /// streaming-v2 Phase 3h-gate — `--streaming-window-shift` capture stash.
+    pub streaming_window_shift:
+        ResMut<'w, super::streaming_window_shift::StreamingWindowShiftState>,
 }
 
 /// The driver resource: the current phase + a per-phase tick counter.
@@ -457,8 +509,7 @@ pub fn e2e_driver(
     mut oasis: ResMut<super::oasis_edit_visual::OasisEditVisualState>,
     mut small_edit: ResMut<super::small_edit_visual::SmallEditVisualState>,
     mut small_edit_repro: ResMut<super::small_edit_repro::SmallEditReproState>,
-    mut vox_gpu_oracle: ResMut<super::vox_gpu_oracle::VoxGpuOracleState>,
-    mut vox_web_parity: ResMut<super::vox_web_parity::VoxWebParityState>,
+    mut late_gates: LateGateStates,
     world_data: Option<ResMut<crate::world::data::WorldData>>,
     diagnostics: Res<DiagnosticsStore>,
     pipeline_scan: Res<PipelineScanResult>,
@@ -574,6 +625,25 @@ pub fn e2e_driver(
         // process — the e2e binary does NOT, but the reset is cheap +
         // safe).
         super::tracing_error_counter::reset_tracing_error_count();
+    }
+
+    // streaming-v2 Phase 3h-gate — streaming-window-shift fast-path. Routes
+    // into StreamingWindowShiftWarmup on tick 0 when the flag is set. The
+    // camera is NEVER written by this driver in the StreamingWindowShift*
+    // phases — the streaming install path's `InitialCameraPose` is the only
+    // camera state, so the camera's absolute world position is identical
+    // across capture A and capture B. The forced `set_origin` shift is fired
+    // by `streaming_window_shift::drive_streaming_window_shift` (an Update
+    // system, `.after(e2e_driver)`).
+    let streaming_window_shift_mode = app_args
+        .as_deref()
+        .is_some_and(|a| a.streaming_window_shift_mode);
+    if streaming_window_shift_mode
+        && state.phase == E2ePhase::Warmup
+        && state.phase_ticks == 0
+    {
+        state.phase = E2ePhase::StreamingWindowShiftWarmup;
+        state.phase_ticks = 0;
     }
 
     match state.phase {
@@ -1595,8 +1665,8 @@ pub fn e2e_driver(
                             filename
                         );
                         super::vox_gpu_oracle::save_oracle_screenshot(&fb, filename);
-                        vox_gpu_oracle.captured = Some(fb);
-                        vox_gpu_oracle.saved = true;
+                        late_gates.vox_gpu_oracle.captured = Some(fb);
+                        late_gates.vox_gpu_oracle.saved = true;
                         outcome.gate_result = Some(Ok(()));
                         exit.write(AppExit::Success);
                         state.phase = E2ePhase::Done;
@@ -1695,8 +1765,8 @@ pub fn e2e_driver(
                             }
                         }
 
-                        vox_web_parity.captured = Some(fb);
-                        vox_web_parity.saved = true;
+                        late_gates.vox_web_parity.captured = Some(fb);
+                        late_gates.vox_web_parity.saved = true;
                         outcome.gate_result = Some(Ok(()));
                         exit.write(AppExit::Success);
                         state.phase = E2ePhase::Done;
@@ -1722,6 +1792,172 @@ pub fn e2e_driver(
                 exit.write(AppExit::error());
                 state.phase = E2ePhase::Done;
             }
+        }
+        // ---- streaming-window-shift phases (streaming-v2 Phase 3h-gate) --
+        //
+        // The camera is left at the streaming install-time pose for the
+        // whole run — these phases NEVER write the camera Transform. The
+        // camera's absolute world position is therefore identical across
+        // capture A and capture B; the only variable is the residency
+        // origin (advanced by `drive_streaming_window_shift`). Any A→B pixel
+        // delta is attributable to the origin shift, with zero camera
+        // parallax — that is the gate's isolation property.
+        E2ePhase::StreamingWindowShiftWarmup => {
+            let _ = &mut camera;
+            state.phase_ticks += 1;
+            if state.phase_ticks
+                >= super::streaming_window_shift::STREAMING_WINDOW_SHIFT_WARMUP_FRAMES
+            {
+                screenshot.0 = None;
+                state.phase = E2ePhase::StreamingWindowShiftShootA;
+                state.phase_ticks = 0;
+            }
+        }
+        E2ePhase::StreamingWindowShiftShootA => {
+            shoot_primary_window(&mut commands);
+            state.phase = E2ePhase::StreamingWindowShiftDrainA;
+            state.phase_ticks = 0;
+        }
+        E2ePhase::StreamingWindowShiftDrainA => {
+            state.phase_ticks += 1;
+            if let Some(image) = screenshot.0.take() {
+                match Framebuffer::from_image(&image) {
+                    Ok(fb) => {
+                        println!(
+                            "e2e_render --streaming-window-shift: capture A \
+                             (boot origin) {}x{}",
+                            fb.width(),
+                            fb.height()
+                        );
+                        super::streaming_window_shift::save_streaming_window_shift_screenshot(
+                            &fb,
+                            super::streaming_window_shift::STREAMING_WINDOW_SHIFT_FRAME_A_PNG,
+                        );
+                        late_gates.streaming_window_shift.frame_a = Some(fb);
+                        state.phase = E2ePhase::StreamingWindowShiftDoShift;
+                        state.phase_ticks = 0;
+                    }
+                    Err(msg) => {
+                        let err = format!(
+                            "streaming-window-shift: capture A decode failed: {msg}"
+                        );
+                        eprintln!("e2e_render: FAIL — {err}");
+                        outcome.gate_result = Some(Err(err));
+                        exit.write(AppExit::error());
+                        state.phase = E2ePhase::Done;
+                    }
+                }
+            } else if state.phase_ticks
+                >= super::streaming_window_shift::STREAMING_WINDOW_SHIFT_DRAIN_FRAMES
+            {
+                let err = format!(
+                    "streaming-window-shift: capture A never delivered within {} \
+                     drain frames",
+                    super::streaming_window_shift::STREAMING_WINDOW_SHIFT_DRAIN_FRAMES,
+                );
+                eprintln!("e2e_render: FAIL — {err}");
+                outcome.gate_result = Some(Err(err));
+                exit.write(AppExit::error());
+                state.phase = E2ePhase::Done;
+            }
+        }
+        E2ePhase::StreamingWindowShiftDoShift => {
+            // The gate's `drive_streaming_window_shift` Update system fires
+            // the forced `set_origin` shift this tick (it runs
+            // `.after(e2e_driver)` and gates on this exact phase). Advance
+            // straight to the post-shift settle wait.
+            state.phase = E2ePhase::StreamingWindowShiftWaitPostShift;
+            state.phase_ticks = 0;
+        }
+        E2ePhase::StreamingWindowShiftWaitPostShift => {
+            state.phase_ticks += 1;
+            if state.phase_ticks
+                >= super::streaming_window_shift::STREAMING_WINDOW_SHIFT_POST_SHIFT_WAIT_FRAMES
+            {
+                screenshot.0 = None;
+                state.phase = E2ePhase::StreamingWindowShiftShootB;
+                state.phase_ticks = 0;
+            }
+        }
+        E2ePhase::StreamingWindowShiftShootB => {
+            shoot_primary_window(&mut commands);
+            state.phase = E2ePhase::StreamingWindowShiftDrainB;
+            state.phase_ticks = 0;
+        }
+        E2ePhase::StreamingWindowShiftDrainB => {
+            state.phase_ticks += 1;
+            if let Some(image) = screenshot.0.take() {
+                match Framebuffer::from_image(&image) {
+                    Ok(fb) => {
+                        println!(
+                            "e2e_render --streaming-window-shift: capture B \
+                             (origin advanced +1 segment X, identical absolute \
+                             camera pose) {}x{}",
+                            fb.width(),
+                            fb.height()
+                        );
+                        super::streaming_window_shift::save_streaming_window_shift_screenshot(
+                            &fb,
+                            super::streaming_window_shift::STREAMING_WINDOW_SHIFT_FRAME_B_PNG,
+                        );
+                        late_gates.streaming_window_shift.frame_b = Some(fb);
+                        state.phase = E2ePhase::StreamingWindowShiftAssert;
+                        state.phase_ticks = 0;
+                    }
+                    Err(msg) => {
+                        let err = format!(
+                            "streaming-window-shift: capture B decode failed: {msg}"
+                        );
+                        eprintln!("e2e_render: FAIL — {err}");
+                        outcome.gate_result = Some(Err(err));
+                        exit.write(AppExit::error());
+                        state.phase = E2ePhase::Done;
+                    }
+                }
+            } else if state.phase_ticks
+                >= super::streaming_window_shift::STREAMING_WINDOW_SHIFT_DRAIN_FRAMES
+            {
+                let err = format!(
+                    "streaming-window-shift: capture B never delivered within {} \
+                     drain frames",
+                    super::streaming_window_shift::STREAMING_WINDOW_SHIFT_DRAIN_FRAMES,
+                );
+                eprintln!("e2e_render: FAIL — {err}");
+                outcome.gate_result = Some(Err(err));
+                exit.write(AppExit::error());
+                state.phase = E2ePhase::Done;
+            }
+        }
+        E2ePhase::StreamingWindowShiftAssert => {
+            use super::gate::Gate;
+            let gate = super::streaming_window_shift::StreamingWindowShiftGate;
+            let before = late_gates.streaming_window_shift.frame_a.take();
+            let after = late_gates.streaming_window_shift.frame_b.take();
+            let result = gate
+                .assert(before.as_ref(), after.as_ref())
+                .map(|msg| {
+                    println!("e2e_render --streaming-window-shift: {msg}");
+                });
+            match &result {
+                Ok(()) => {
+                    println!(
+                        "e2e_render: streaming-window-shift gate — pre-fix \
+                         capture run complete. This gate is a capture harness \
+                         for symptom 2 (\"every reposition the world moves \
+                         forward\"); it reports the raw analytical metric and \
+                         exits 0. The threshold is a PROVISIONAL uncalibrated \
+                         placeholder and is calibrated downstream against the \
+                         user-confirmed captures."
+                    );
+                    exit.write(AppExit::Success);
+                }
+                Err(msg) => {
+                    eprintln!("e2e_render: FAIL —\n{msg}");
+                    exit.write(AppExit::error());
+                }
+            }
+            outcome.gate_result = Some(result);
+            state.phase = E2ePhase::Done;
         }
         E2ePhase::Done => {
             // `AppExit` is written; the winit runner sees `should_exit()` and

@@ -57,6 +57,12 @@ pub enum GateKind {
     /// Gate-trait consumer; mouse-pick + `ray_traversal` over the streaming
     /// CPU-mirror READ path's load-bearing analytical assertion).
     StreamingMousePick,
+    /// streaming-v2 Phase 3h-gate — `--streaming-window-shift` gate. Captures
+    /// symptom 2 ("every reposition the world moves forward"): a forced
+    /// window-origin `set_origin` shift with the camera held at a fixed
+    /// absolute world pose, two captures isolating the artefact from camera
+    /// parallax.
+    StreamingWindowShift,
 }
 
 /// Per-gate frame budget. Each gate's [`Gate::frame_budget`] returns a

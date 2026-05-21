@@ -37,6 +37,10 @@ pub mod streaming_window;
 // streaming-v2 Phase 3c — `--streaming-mouse-pick` gate (second Gate-trait
 // consumer; analytical + framebuffer-delta mouse-pick assertion).
 pub mod streaming_mouse_pick;
+// streaming-v2 Phase 3h-gate — `--streaming-window-shift` gate (captures
+// symptom 2: "every reposition the world moves forward" — a forced
+// window-origin shift with the camera held at a fixed absolute world pose).
+pub mod streaming_window_shift;
 pub mod tracing_error_counter;
 pub mod vox_e2e;
 pub mod vox_gpu_construction;
@@ -238,6 +242,7 @@ pub fn add_e2e_systems(app: &mut App) {
         .init_resource::<small_edit_repro::SmallEditReproState>()
         .init_resource::<vox_gpu_oracle::VoxGpuOracleState>()
         .init_resource::<vox_web_parity::VoxWebParityState>()
+        .init_resource::<streaming_window_shift::StreamingWindowShiftState>()
         .init_resource::<tracing_error_counter::TracingErrorCounter>()
         .add_systems(Startup, setup_e2e_camera)
         // The driver owns the deterministic camera motion — it writes the
@@ -305,7 +310,20 @@ pub fn add_e2e_systems(app: &mut App) {
         // streaming-v2 Phase 3d-tail item D — perf observation system. Logs
         // per-frame wall-clock + top-N render-graph CPU spans every 10
         // frames. Gated on `streaming_mouse_pick_mode = true`.
-        .add_systems(Update, streaming_mouse_pick::observe_streaming_perf);
+        .add_systems(Update, streaming_mouse_pick::observe_streaming_perf)
+        // streaming-v2 Phase 3h-gate — streaming-window-shift forced-shift
+        // system. Fires the `WindowedSlotMap::set_origin` shift exactly once
+        // at the `StreamingWindowShiftDoShift` driver phase (gated on
+        // `streaming_window_shift_mode = true`). Runs `.after(e2e_driver)` so
+        // the driver has advanced into the DoShift phase this tick, and
+        // `.before(track_and_pin_camera)` so the camera Transform re-pin
+        // observes the new origin the same frame.
+        .add_systems(
+            Update,
+            streaming_window_shift::drive_streaming_window_shift
+                .after(driver::e2e_driver)
+                .before(crate::streaming::track_and_pin_camera),
+        );
 
     // The render-world half of the pipeline scan: the scan system runs every
     // render frame in the `Render` schedule (after all the prepare/queue

@@ -338,6 +338,20 @@ fn parse_gate_command(args: &[String]) -> BootCommand {
             run: bevy_naadf::e2e::streaming_mouse_pick::run_streaming_mouse_pick,
         };
     }
+    // streaming-v2 Phase 3h-gate — `--streaming-window-shift`. Captures
+    // symptom 2 ("every reposition the world moves forward"): boots
+    // `GridPreset::ProceduralStreaming`, captures frame A at the boot
+    // residency origin, forces a +1 segment X window-origin shift via
+    // `WindowedSlotMap::set_origin` without moving the camera in world
+    // space, then captures frame B at the identical absolute camera pose.
+    // Any A→B pixel delta is attributable to the origin shift (zero camera
+    // parallax). Pre-fix capture harness; reports the raw analytical metric.
+    if args.iter().any(|a| a == "--streaming-window-shift") {
+        return BootCommand::NamedGate {
+            gate: GateKind::StreamingWindowShift,
+            run: bevy_naadf::e2e::streaming_window_shift::run_streaming_window_shift,
+        };
+    }
     if args.iter().any(|a| a == "--entities") {
         return BootCommand::EntitiesBoot;
     }
