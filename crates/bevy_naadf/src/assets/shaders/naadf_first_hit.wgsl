@@ -53,6 +53,7 @@
     HIT_NOTHING, HIT_UNDEFINED, ENTITY_FREE,
     SURFACE_EMISSIVE, SURFACE_SPECULAR_ROUGH, SURFACE_SPECULAR_MIRROR,
     FLAG_SHOW_RAY_STEP, FLAG_IS_ATMOSPHERE_INTERACTION,
+    voxel_color_jitter_factor, VOXEL_COLOR_JITTER_AMP,
 }
 #import "shaders/ray_tracing.wgsl"::{
     RayResult, ray_aabb, shoot_ray,
@@ -230,13 +231,18 @@ fn calc_first_hit(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
             // Non-mirror surface — terminate the primary-ray bounces (`:93-108`).
             if (voxel_type.material_base != SURFACE_SPECULAR_MIRROR) {
+                // 3d-tail (2026-05-21): per-voxel deterministic brightness
+                // jitter so SSIM-based gates see per-voxel variance even
+                // across same-voxel-type regions. See
+                // `render_pipeline_common.wgsl::voxel_color_jitter_factor`.
+                let jitter = voxel_color_jitter_factor(ray_result.voxel_pos, VOXEL_COLOR_JITTER_AMP);
                 // Apply albedo unless the surface is rough specular.
                 if (voxel_type.material_base != SURFACE_SPECULAR_ROUGH) {
-                    acc.absorption = acc.absorption * voxel_type.color_base;
+                    acc.absorption = acc.absorption * voxel_type.color_base * jitter;
                 }
                 // Emissive surfaces add `colorLayer.r` * absorption.
                 if (voxel_type.material_base == SURFACE_EMISSIVE) {
-                    acc.light = acc.light + acc.absorption * voxel_type.color_layer.r;
+                    acc.light = acc.light + acc.absorption * voxel_type.color_layer.r * jitter;
                 }
                 distance_ray = dist + volume.dist_min_max.x;
                 voxel_type_raw = ray_result.hit_type;

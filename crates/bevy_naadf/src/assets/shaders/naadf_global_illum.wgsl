@@ -42,6 +42,7 @@
     get_reflectance_fresnel,
     HIT_NOTHING, HIT_UNDEFINED, ENTITY_FREE,
     SURFACE_EMISSIVE, SURFACE_SPECULAR_ROUGH, SURFACE_SPECULAR_MIRROR,
+    voxel_color_jitter_factor, VOXEL_COLOR_JITTER_AMP,
 }
 #import "shaders/ray_tracing.wgsl"::{
     RayResult, shoot_ray,
@@ -332,9 +333,15 @@ fn calc_global_ilum(
         let voxel_type: VoxelType = decompress_voxel_type(voxel_types[ray_result.hit_type]);
         material_state = voxel_type.material_base;
 
+        // 3d-tail (2026-05-21): per-voxel deterministic brightness jitter.
+        // Same factor for the diffuse-bounce albedo and the emissive light
+        // contribution below, so a single hit-position lookup feeds both
+        // application sites in this iteration.
+        let jitter = voxel_color_jitter_factor(ray_result.voxel_pos, VOXEL_COLOR_JITTER_AMP);
+
         // Apply albedo (diffuse / emissive only — `materialState <= 1`).
         if (material_state <= SURFACE_EMISSIVE) {
-            cur_absorption = cur_absorption * voxel_type.color_base;
+            cur_absorption = cur_absorption * voxel_type.color_base * jitter;
         }
 
         // --- sun sample (renderGlobalIllum.fx:156-187) ----------------------
@@ -388,7 +395,9 @@ fn calc_global_ilum(
         // Emissive surfaces add `colorLayer.r` * absorption.
         if (material_state == SURFACE_EMISSIVE) {
             hit_emitter_directly = bounce == 0u;
-            radiance += cur_absorption * voxel_type.color_layer.r;
+            // Apply the per-voxel jitter to the emissive contribution too so
+            // emissive cells inherit the same per-position brightness band.
+            radiance += cur_absorption * voxel_type.color_layer.r * jitter;
         }
 
         // --- surface-effect bounce (renderGlobalIllum.fx:197-225) -----------

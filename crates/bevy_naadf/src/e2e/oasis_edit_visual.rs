@@ -131,7 +131,16 @@ pub const OASIS_DRAIN_FRAMES: u32 = 16;
 /// Erase-sphere radius in voxels. Chosen large enough to cover ~10-15% of
 /// the framebuffer's central rect from the birdseye pose (so the diff is
 /// unambiguously caused by the geometry change, not noise).
-pub const OASIS_ERASE_RADIUS: f32 = 30.0;
+///
+/// **3d-tail (2026-05-21)**: boosted 4× (was 30.0). User-visual QA observed
+/// that under the birdseye-over-world-centre pose the radius-30 erase
+/// projected to only a small fraction of the central rect — the framebuffer
+/// Δ assertion still passed, but the visual was uncompelling. 4× linear
+/// (= 64× volumetric) increase produces a clearly-visible erase. The
+/// existing `OASIS_EDIT_DIFF_FLOOR = 8.0` rect-Δ floor is calibrated against
+/// "any meaningful edit", so the bigger brush only overshoots it harder;
+/// no floor adjustment needed.
+pub const OASIS_ERASE_RADIUS: f32 = 120.0;
 
 // ---------------------------------------------------------------------------
 // Diff threshold + bounding box fractions

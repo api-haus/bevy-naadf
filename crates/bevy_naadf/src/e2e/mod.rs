@@ -301,7 +301,11 @@ pub fn add_e2e_systems(app: &mut App) {
             Update,
             streaming_mouse_pick::apply_mouse_pick_and_capture_result
                 .after(driver::e2e_driver),
-        );
+        )
+        // streaming-v2 Phase 3d-tail item D — perf observation system. Logs
+        // per-frame wall-clock + top-N render-graph CPU spans every 10
+        // frames. Gated on `streaming_mouse_pick_mode = true`.
+        .add_systems(Update, streaming_mouse_pick::observe_streaming_perf);
 
     // The render-world half of the pipeline scan: the scan system runs every
     // render frame in the `Render` schedule (after all the prepare/queue

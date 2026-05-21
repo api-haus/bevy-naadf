@@ -41,7 +41,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::Instant;
 
+use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
 
 use crate::camera::position_split::PositionSplit;
@@ -537,6 +539,125 @@ fn region_mean_pixel_delta(a: &Framebuffer, b: &Framebuffer, rect: Rect) -> f32 
         0.0
     } else {
         (acc / (n as f64 * 3.0)) as f32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3d-tail (2026-05-21) — perf observation system for item D
+// ---------------------------------------------------------------------------
+//
+// User-reported symptom: `--streaming-mouse-pick` runs at ~1 fps. The brief
+// for 3d-tail's item D explicitly says: OBSERVE, do NOT fix. This system is
+// the observation surface.
+//
+// Output: every 10 frames (driven by Bevy's update tick), prints one line
+// with `f=<count> dt_p50=<ms> dt_p99=<ms> fps=<smoothed>` AND a sorted-by-
+// CPU-time top-5 render-graph span dump from `RenderDiagnosticsPlugin`'s
+// `render/<span>/elapsed_cpu` diagnostic family. The output goes to stdout
+// alongside the existing `streaming-world: f=...` log lines so the per-
+// frame timeline + the per-stage CPU breakdown are in the same log.
+//
+// Gating: only fires when `args.streaming_mouse_pick_mode = true` so it
+// doesn't pollute other gates' output.
+
+/// Per-frame elapsed-time accumulator (main-world clock).
+#[derive(Resource, Default)]
+pub struct PerfObsState {
+    pub last_print_frame: u32,
+    pub last_frame_instant: Option<Instant>,
+    pub frame_count: u32,
+    pub deltas_ms: Vec<f32>,
+}
+
+/// Per-frame observation system. Wired only when
+/// `streaming_mouse_pick_mode = true`. Bevy's `FrameTimeDiagnosticsPlugin`
+/// gives us `fps` / `frame_time` smoothed averages; we ALSO record raw
+/// frame deltas locally so we can surface p50 / p99 / max per 10-frame
+/// window — the smoothed averages alone hide the 1-fps spikes the user
+/// is reporting.
+pub fn observe_streaming_perf(
+    args: Option<Res<crate::AppArgs>>,
+    diagnostics: Res<DiagnosticsStore>,
+    mut state: Local<PerfObsState>,
+) {
+    let Some(args) = args else { return; };
+    if !args.streaming_mouse_pick_mode {
+        return;
+    }
+
+    // Record per-frame wall-clock delta.
+    let now = Instant::now();
+    if let Some(prev) = state.last_frame_instant {
+        let dt_ms = now.duration_since(prev).as_secs_f32() * 1000.0;
+        state.deltas_ms.push(dt_ms);
+    }
+    state.last_frame_instant = Some(now);
+    state.frame_count = state.frame_count.saturating_add(1);
+
+    // Print every 10 frames.
+    if state.frame_count < state.last_print_frame.saturating_add(10) {
+        return;
+    }
+    state.last_print_frame = state.frame_count;
+
+    // Compute p50 / p99 / max over recent deltas.
+    let mut sorted = state.deltas_ms.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p50 = sorted
+        .get(sorted.len() / 2)
+        .copied()
+        .unwrap_or(f32::NAN);
+    let p99_idx = ((sorted.len() as f32) * 0.99) as usize;
+    let p99 = sorted
+        .get(p99_idx.min(sorted.len().saturating_sub(1)))
+        .copied()
+        .unwrap_or(f32::NAN);
+    let max_ms = sorted.last().copied().unwrap_or(f32::NAN);
+
+    // Smoothed FPS from FrameTimeDiagnosticsPlugin.
+    let fps_smoothed = diagnostics
+        .get(&FrameTimeDiagnosticsPlugin::FPS)
+        .and_then(|d| d.smoothed())
+        .unwrap_or(f32::NAN as f64);
+
+    // Walk every diagnostic with a path starting `render/` and ending
+    // `/elapsed_cpu`, collect (span, smoothed ms), sort, top-N.
+    let mut spans: Vec<(String, f64)> = Vec::new();
+    for d in diagnostics.iter() {
+        let p = d.path().as_str();
+        if !(p.starts_with("render/") && p.ends_with("/elapsed_cpu")) {
+            continue;
+        }
+        let Some(ms) = d.smoothed() else { continue; };
+        if ms <= 0.0 {
+            continue;
+        }
+        let span_name = p
+            .trim_start_matches("render/")
+            .trim_end_matches("/elapsed_cpu")
+            .to_string();
+        spans.push((span_name, ms));
+    }
+    spans.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let top_n = 8;
+    let top_str = spans
+        .iter()
+        .take(top_n)
+        .map(|(n, ms)| format!("{n}={ms:.2}ms"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let total_render_cpu_ms: f64 = spans.iter().map(|(_, ms)| *ms).sum();
+
+    println!(
+        "perf-obs: f={} dt_p50={:.2}ms dt_p99={:.2}ms dt_max={:.2}ms fps_smoothed={:.2} \
+         render_cpu_total={:.2}ms top: {}",
+        state.frame_count, p50, p99, max_ms, fps_smoothed, total_render_cpu_ms, top_str,
+    );
+
+    // Trim the deltas ring so it doesn't grow without bound.
+    if state.deltas_ms.len() > 600 {
+        let drop = state.deltas_ms.len() - 600;
+        state.deltas_ms.drain(0..drop);
     }
 }
 

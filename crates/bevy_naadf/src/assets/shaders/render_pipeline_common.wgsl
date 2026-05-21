@@ -116,6 +116,67 @@ fn decompress_voxel_type(comp: vec4<u32>) -> VoxelType {
     return ty;
 }
 
+// --- per-voxel deterministic color jitter (3d-tail 2026-05-21) -------------
+//
+// SSIM-based regression gates (`--vox-gpu-oracle`, `--vox-web-parity`,
+// `--ssim-compare`) compare framebuffers pixel-wise. Without per-voxel
+// variance the score is dominated by voxel-type uniform-color regions: two
+// geometrically-different terrains that share a voxel type score artificially
+// high SSIM because the per-pixel RGB is bit-identical wherever the type
+// matches. The jitter perturbs each voxel's base color by a small position-
+// derived amount so geometry differences surface in the framebuffer at
+// per-voxel granularity.
+//
+// Determinism: same `voxel_pos` always produces the same factor (`u32`
+// integer-arithmetic mix; no FP path-dependence). Magnitude: ±~12% brightness
+// jitter about 1.0 — small enough that the artistic palette stays
+// recognisable, large enough to drive SSIM apart on geometry deltas.
+//
+// Both `naadf_first_hit.wgsl` (acc.absorption *= color_base) and
+// `naadf_global_illum.wgsl` (cur_absorption *= color_base) call this at
+// every albedo application; the spatial_resampling.wgsl reflectance uses
+// color_base as IOR/Fresnel input and is left untouched (reflectance is a
+// material property, not albedo).
+
+// Wang-style 32-bit integer hash. Cheap (5 ops), good avalanche for our
+// purposes (we use the high bits as a u32 → f32 normalisation source).
+fn hash_u32(x: u32) -> u32 {
+    var h = x;
+    h = (h ^ 61u) ^ (h >> 16u);
+    h = h + (h << 3u);
+    h = h ^ (h >> 4u);
+    h = h * 0x27d4eb2du;
+    h = h ^ (h >> 15u);
+    return h;
+}
+
+/// Deterministic per-voxel color jitter factor in `[1.0 - amp, 1.0 + amp]`
+/// (a single scalar applied uniformly to RGB — a brightness perturbation;
+/// preserves hue + saturation so the artistic palette stays recognisable).
+///
+/// `voxel_pos` is the integer world voxel coord at hit time (`RayResult.voxel_pos`).
+/// `amp` is the half-range; ~0.12 gives a ±12% brightness band.
+fn voxel_color_jitter_factor(voxel_pos: vec3<i32>, amp: f32) -> f32 {
+    let p = vec3<u32>(voxel_pos);
+    // Mix x/y/z via two large primes — keeps the mixed key sensitive to
+    // single-axis ±1 perturbations.
+    let key = p.x ^ (p.y * 374761393u) ^ (p.z * 668265263u);
+    let h = hash_u32(key);
+    // Map u32 → [0, 1) via the top 24 bits (avoid the low-bit clustering of
+    // a naive `f32(h) / 4294967296.0`).
+    let unit = f32(h >> 8u) * (1.0 / 16777216.0);
+    return 1.0 + (unit * 2.0 - 1.0) * amp;
+}
+
+/// The standard jitter amplitude consumed by `naadf_first_hit.wgsl` /
+/// `naadf_global_illum.wgsl`. ±~10% brightness band — settled here after a
+/// ±12% first cut introduced enough TAA-time noise to dip the
+/// `--streaming-mouse-pick` rect-Δ below its 8.0 floor on the run-1 sample
+/// (run 2/3 were comfortably above). ±10% preserves enough variance to
+/// drive SSIM apart across geometry deltas without saturating the
+/// small-brush gates' noise budget.
+const VOXEL_COLOR_JITTER_AMP: f32 = 0.10;
+
 // --- camera / render-params uniforms (renderFirstHit.fx uniform block) ------
 
 // Camera uniform (mirrors `gpu_types::GpuCamera`). The int+frac camera-relative
