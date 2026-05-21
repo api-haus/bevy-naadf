@@ -44,17 +44,27 @@ Reapply the streaming voxel functionality from old `feat/streaming-world` onto r
 - [x] Step 3 — Method presentation
 - [x] Step 4 — Architectural Q&A (rot consolidation: aggressive · R26: defer-decide-after-write-path · PR shape: phased per stage · old worktree: checkpoint-commit)
 - [x] Step 5 — Shared-context files (`README.md` + `01-context.md`)
-- [ ] Preservation checkpoint commit on OLD worktree (`feat/streaming-world` — Phase A gate code + screenshots)
-- [ ] Step 6 — Phase 1 dispatch: port-surface mapping (`delegate-architect` → `02-port-surface.md`)
-- [ ] Step 6 — Phase 2 dispatch: WRITE-path semantics architecture (`delegate-architect` → `03-write-path-design.md`)
-- [ ] **HARD GATE** — user picks S1 A/B/C; user-approved divergence documented
-- [ ] Step 6 — Phase 3a dispatch: streaming core + CLI + GPU noise (`general-purpose` → `04-impl-3a-streaming-core.md`)
-- [ ] Step 6 — Phase 3b dispatch: WRITE-path redesign (`general-purpose` → `04-impl-3b-write-path.md`)
-- [ ] Step 6 — Phase 3c dispatch: read-path widening + brushes (`general-purpose` → `04-impl-3c-read-path.md`)
-- [ ] Step 6 — Phase 3d dispatch: e2e gates with `Gate` trait adoption (`general-purpose` → `04-impl-3d-e2e-gates.md`)
-- [ ] Step 6 — Phase 4 dispatch: regression sweep (`general-purpose` → `05-regression.md`)
+- [x] Preservation checkpoint commit on OLD worktree (`feat/streaming-world @ 721c320`)
+- [x] Phase 1 — port-surface mapping (`02-port-surface.md` — ~102 rows, 7 decisions, 12 assumptions, 14 side-notes) — committed at `5de51f8`
+- [x] Phase 2 — WRITE-path semantics architecture (`03-write-path-design.md` — recommends Option B, snapshot resource) — committed at `059f651`
+- [x] **HARD GATE** — user picked Option B (snapshot resource); deliberate divergence approved per faithful-port rule
+- [x] Phase 3a — scaffold (WGSL widening + bind group + Residency stub + W2 docblock + 3 noise WGSL files) — `04-impl-3a.md`, committed at `4325b1a`. 183/183 tests, baseline bit-identical.
+- [x] Phase 3b — module + WorldDataSnapshot scaffold + streaming_window gate (10 streaming/*.rs files + GridPreset::ProceduralStreaming + StreamingPlugin body + Gate trait first consumer) — `04-impl-3b.md`, committed at `777326f`. 266/266 tests, streaming preset cold-starts cleanly. 3 architectural debts surfaced.
+- [x] Phase 3c-substrate — READ-path widening + brush plumbing + mouse-pick gate (substrate) (`pick_and_dispatch_brush` extraction, Option<&Residency>+Option<&WorldDataSnapshot> threading, populate_slot/evict_slot/read_chunk API, StreamingMousePickGate, OasisAssert mode-gated dispatch — 3b debt 1 partial resolution) — `04-impl-3c.md`, committed at `b81892d`. 270/270 tests, mouse-pick gate FAILS pre-fix with deterministic signal across 3 runs (correct behavior — gate detecting the absent snapshot population).
+- [x] Phase 3c-tail blocked-diagnostic — smell-driven escape identified noise_terrain pipeline infrastructure gap; recommended 3-way split — `04-impl-3c-tail.md`, committed at `50663ee`. No source edits.
+- [x] Phase 3c-tail-A — noise_terrain pipeline infrastructure (NaadfPipelines + ConstructionGpu + ConstructionBindGroups fields, prepare_construction alloc block, MIXED_BLOCKS_PER_CHUNK_BUDGETED constant) — `04-impl-3c-tail-A.md`, committed at `556c3fb`. 270/270 tests, baseline bit-identical, streaming-window end-to-end with `dispatched_once=0` as expected.
+- [ ] Phase 3c-tail-B — GPU producer streaming-admission arm (~400-500 LOC in `producer.rs`; consult `04-impl-3c-tail.md` § 4.2; note MIXED_BLOCKS_PER_CHUNK_BUDGETED=64 vs OLD's 2 = 32× workgroup multiplier flagged at 3c-tail-A)
+- [ ] Phase 3c-tail-C — per-admission GPU→CPU readback + StreamingPlugin wiring (~350-450 LOC; consult `04-impl-3c-tail.md` § 4.3; **acceptance criterion: streaming-mouse-pick gate flips to PASS across ≥3 runs**)
+- [ ] Phase 3d — WRITE-path semantics under Option B (`build_chunk_edit_window_from_world` snapshot consultation, `set_voxels_batch` streaming branch, remaining e2e gates: streaming_edit + streaming_multi_edit + streaming_aadf_parity) — consult `03-write-path-design.md` § 10 + § 11
+- [ ] Phase 4 — regression sweep (`05-regression.md`)
 - [ ] **HARD GATE** — user live-visual verification on streaming preset (walkback + edit)
 - [ ] Exit
+
+## Current state for handoff
+
+**HEAD `556c3fb` on `feat/streaming-v2`.** All tests + baseline gate passing. Streaming preset cold-starts cleanly + walks the residency window. Mouse-pick gate currently FAILS deterministically — flipping it to PASS is 3c-tail-C's acceptance criterion (requires 3c-tail-B producer arm landing first).
+
+Next dispatch: 3c-tail-B. Brief spec already documented in `04-impl-3c-tail.md` § 4.2 — port from OLD `crates/bevy_naadf/src/render/construction/mod.rs:3121-3729` (`naadf_gpu_producer_node` streaming arm).
 
 ## Sequenced scope
 
