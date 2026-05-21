@@ -34,6 +34,9 @@ pub mod ssim;
 // streaming-v2 Phase 3b — `--streaming-window` gate (first Gate-trait
 // consumer per approved divergence § 6.1).
 pub mod streaming_window;
+// streaming-v2 Phase 3c — `--streaming-mouse-pick` gate (second Gate-trait
+// consumer; analytical + framebuffer-delta mouse-pick assertion).
+pub mod streaming_mouse_pick;
 pub mod tracing_error_counter;
 pub mod vox_e2e;
 pub mod vox_gpu_construction;
@@ -280,8 +283,24 @@ pub fn add_e2e_systems(app: &mut App) {
                 // pin above.
                 vox_horizon_parity::pin_vox_horizon_camera
                     .after(oasis_edit_visual::pin_oasis_camera),
+                // streaming-v2 Phase 3c — streaming-mouse-pick gate camera
+                // pin (birdseye over streaming world centre). Runs
+                // `.after(pin_oasis_camera)` so the streaming-specific
+                // pose overrides the Oasis birdseye that the
+                // oasis_edit_visual driver routing inherits.
+                streaming_mouse_pick::pin_streaming_mouse_pick_camera
+                    .after(oasis_edit_visual::pin_oasis_camera),
             )
                 .before(crate::camera::sync_position_split),
+        )
+        // streaming-v2 Phase 3c — mouse-pick brush dispatch system. Runs at
+        // OasisApplyEdit phase (gated on streaming_mouse_pick_mode = true).
+        // Mutates `WorldData` + stashes the EditDispatchResult for the
+        // post-App assertion.
+        .add_systems(
+            Update,
+            streaming_mouse_pick::apply_mouse_pick_and_capture_result
+                .after(driver::e2e_driver),
         );
 
     // The render-world half of the pipeline scan: the scan system runs every

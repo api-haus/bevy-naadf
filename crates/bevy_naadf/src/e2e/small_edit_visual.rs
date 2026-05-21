@@ -302,7 +302,7 @@ pub fn count_non_empty_voxels(world_data: &WorldData) -> u64 {
         for y in 0..demo_sy {
             for x in 0..demo_sx {
                 let p = IVec3::new(off_x + x, y, off_z + z);
-                if let Some(t) = world_data.get_voxel_type(p) {
+                if let Some(t) = world_data.get_voxel_type(p, None, None) {
                     if t != VoxelTypeId::EMPTY {
                         count += 1;
                     }
@@ -333,7 +333,7 @@ pub fn apply_small_cube_edit(
     // vox-gpu-rewrite Stage 2: click voxel is the demo-relative coord
     // translated through `demo_origin_v` to its world-space location.
     let click = small_edit_click_voxel_world();
-    let pre_type = world_data.get_voxel_type(click);
+    let pre_type = world_data.get_voxel_type(click, None, None);
     println!(
         "e2e_render --small-edit-visual: pre-edit voxel at {:?} has type {:?}, \
          non-empty voxel count = {}",
@@ -346,7 +346,7 @@ pub fn apply_small_cube_edit(
     let ty = SMALL_EDIT_PAINT_TYPE;
     let is_erase = false;
 
-    crate::editor::tools::cube_brush(world_data, pos, radius, ty, is_erase);
+    crate::editor::tools::cube_brush(world_data, pos, radius, ty, is_erase, None);
 
     let count_after = count_non_empty_voxels(world_data);
     state.voxel_count_after = Some(count_after);
@@ -361,7 +361,7 @@ pub fn apply_small_cube_edit(
         block_records += batch.changed_blocks.len() / 65;
         voxel_records += batch.changed_voxels.len() / 33;
     }
-    let post_type = world_data.get_voxel_type(click);
+    let post_type = world_data.get_voxel_type(click, None, None);
     println!(
         "e2e_render --small-edit-visual: cube_brush returned — voxels {}→{} (Δ={}), \
          click voxel {:?} now {:?}; pending_edits batches {batches}, edited_groups {groups}, \

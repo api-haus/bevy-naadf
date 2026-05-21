@@ -327,6 +327,17 @@ fn parse_gate_command(args: &[String]) -> BootCommand {
             run: bevy_naadf::e2e::streaming_window::run_streaming_window,
         };
     }
+    // streaming-v2 Phase 3c — `--streaming-mouse-pick` (second Gate-trait
+    // consumer). Routes through the OasisApplyEdit driver phase to drive a
+    // synthetic-cursor click via `editor::pick_and_dispatch_brush`; asserts
+    // both an analytical clause (ray_traversal hit + brush_fired) and a
+    // framebuffer pixel-delta floor.
+    if args.iter().any(|a| a == "--streaming-mouse-pick") {
+        return BootCommand::NamedGate {
+            gate: GateKind::StreamingMousePick,
+            run: bevy_naadf::e2e::streaming_mouse_pick::run_streaming_mouse_pick,
+        };
+    }
     if args.iter().any(|a| a == "--entities") {
         return BootCommand::EntitiesBoot;
     }

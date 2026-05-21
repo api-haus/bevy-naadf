@@ -53,6 +53,10 @@ pub enum GateKind {
     /// streaming-v2 Phase 3b — `--streaming-window` gate (first Gate-trait
     /// consumer per approved divergence § 6.1).
     StreamingWindow,
+    /// streaming-v2 Phase 3c — `--streaming-mouse-pick` gate (second
+    /// Gate-trait consumer; mouse-pick + ray_traversal + WorldDataSnapshot
+    /// READ-path widening's load-bearing analytical assertion).
+    StreamingMousePick,
 }
 
 /// Per-gate frame budget. Each gate's [`Gate::frame_budget`] returns a

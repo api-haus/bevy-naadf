@@ -190,6 +190,18 @@ pub struct AppArgs {
     /// streaming residency cold-started + the framebuffer carries non-trivial
     /// terrain luminance.
     pub streaming_window_mode: bool,
+    /// streaming-v2 Phase 3c — when `true`, dispatches the
+    /// [`crate::e2e::streaming_mouse_pick`] gate (second consumer of the
+    /// `Gate` trait). Synthetic-cursor click through
+    /// `editor::pick_and_dispatch_brush` at the framebuffer centre; asserts
+    /// the analytical `hover_hit + brush_fired` clause AND the framebuffer
+    /// pixel-delta floor. Routes through the
+    /// `OasisWarmup → OasisShootBefore → OasisApplyEdit → OasisWaitPostEdit
+    /// → OasisShootAfter → OasisAssert` driver phases (which the gate
+    /// piggybacks on by setting `oasis_edit_visual_mode = true` in its
+    /// defaults overlay), with the OasisApplyEdit phase dispatching the
+    /// mouse-pick instead of the oasis erase brush.
+    pub streaming_mouse_pick_mode: bool,
     /// streaming-v2 Phase 3b — `GridPreset::ProceduralStreaming` noise preset
     /// id (currently only `0 = SimpleTerrain` is wired in chunk_source).
     pub noise_preset: u32,
@@ -237,6 +249,7 @@ impl Default for AppArgs {
             vox_horizon_native_phase: false,
             // streaming-v2 Phase 3b — non-streaming defaults.
             streaming_window_mode: false,
+            streaming_mouse_pick_mode: false,
             noise_preset: 0,
             noise_seed: 42,
             sea_level: 256.0,

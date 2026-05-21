@@ -25,6 +25,7 @@
 
 use bevy::math::{IVec3, Vec3};
 
+use crate::streaming::Residency;
 use crate::voxel::{VoxelTypeId, CELL_DIM};
 use crate::world::data::{ChunkUniformEdit, VoxelEdit, WorldData};
 
@@ -154,6 +155,13 @@ impl SolidBrushShape for SphereShape {
 /// [`WorldData::set_chunks_uniform_batch`], per-voxel test mixed-chunks via
 /// [`WorldData::set_voxels_batch`]. Owns the iteration skeleton that
 /// [`cube_brush`] and [`sphere_brush`] previously duplicated.
+///
+/// streaming-v2 Phase 3c — `Option<&Residency>` parameter for forward
+/// compatibility with the 3d WRITE-path snapshot consultation. At 3c the
+/// parameter threads through but `set_voxels_batch` / `set_chunks_uniform_batch`
+/// ignore it (the WRITE-path still reads from `WorldData::*_cpu` which is
+/// empty under streaming — same write-path bug Option B's 3d will fix).
+#[allow(clippy::too_many_arguments)]
 fn apply_solid_brush<S: SolidBrushShape>(
     shape: &S,
     world_data: &mut WorldData,
@@ -161,6 +169,7 @@ fn apply_solid_brush<S: SolidBrushShape>(
     radius: f32,
     ty: VoxelTypeId,
     is_erase: bool,
+    _residency: Option<&Residency>,
 ) {
     if radius <= 0.0 {
         return;
@@ -223,7 +232,16 @@ fn apply_solid_brush<S: SolidBrushShape>(
 /// no `chunksToEditInside[]` array). Paint walks per-voxel across the full
 /// brush AABB and applies `get_voxel_type` per voxel to gate non-empty
 /// replacement.
-pub fn paint_brush(world_data: &mut WorldData, pos: Vec3, radius: f32, ty: VoxelTypeId) {
+///
+/// streaming-v2 Phase 3c — `Option<&Residency>` parameter threads through to
+/// `set_voxels_batch` (no-op consumer at 3c; load-bearing in 3d's WRITE-path).
+pub fn paint_brush(
+    world_data: &mut WorldData,
+    pos: Vec3,
+    radius: f32,
+    ty: VoxelTypeId,
+    residency: Option<&Residency>,
+) {
     if radius <= 0.0 {
         return;
     }
@@ -238,8 +256,13 @@ pub fn paint_brush(world_data: &mut WorldData, pos: Vec3, radius: f32, ty: Voxel
                 let d = (voxel.as_vec3() + Vec3::splat(0.5)) - pos;
                 if d.length_squared() < r2 {
                     // Paint: replace only existing non-empty voxels.
+                    // streaming-v2 Phase 3c — snapshot threading deferred to
+                    // 3d's WRITE-path. At 3c paint_brush's get_voxel_type
+                    // gate returns None on every streaming read (snapshot
+                    // empty), so paint_brush on streaming presets no-ops
+                    // until 3d populates the snapshot.
                     if world_data
-                        .get_voxel_type(voxel)
+                        .get_voxel_type(voxel, residency, None)
                         .is_some_and(|t| t != VoxelTypeId::EMPTY)
                     {
                         edits.push(VoxelEdit { pos: voxel, ty });
@@ -264,8 +287,9 @@ pub fn cube_brush(
     radius: f32,
     ty: VoxelTypeId,
     is_erase: bool,
+    residency: Option<&Residency>,
 ) {
-    apply_solid_brush(&CubeShape, world_data, pos, radius, ty, is_erase);
+    apply_solid_brush(&CubeShape, world_data, pos, radius, ty, is_erase, residency);
 }
 
 /// Sphere brush — Euclidean `r²` distance check. Solid (writes ALL voxels
@@ -280,8 +304,9 @@ pub fn sphere_brush(
     radius: f32,
     ty: VoxelTypeId,
     is_erase: bool,
+    residency: Option<&Residency>,
 ) {
-    apply_solid_brush(&SphereShape, world_data, pos, radius, ty, is_erase);
+    apply_solid_brush(&SphereShape, world_data, pos, radius, ty, is_erase, residency);
 }
 
 #[cfg(test)]
@@ -316,16 +341,16 @@ mod tests {
         let pos = Vec3::new(32.0, 16.0, 32.0);
         let radius = 4.0;
         let ty = VoxelTypeId(7);
-        sphere_brush(&mut wd, pos, radius, ty, false);
+        sphere_brush(&mut wd, pos, radius, ty, false, None);
 
         // Sample inside the sphere — voxel at (32,16,32) centre + 0.5: d≈0.5,
         // length_squared ~0.75 < 16 → should be type 7.
-        assert_eq!(wd.get_voxel_type(IVec3::new(32, 16, 32)), Some(ty));
-        assert_eq!(wd.get_voxel_type(IVec3::new(33, 16, 32)), Some(ty));
-        assert_eq!(wd.get_voxel_type(IVec3::new(30, 14, 30)), Some(ty));
+        assert_eq!(wd.get_voxel_type(IVec3::new(32, 16, 32), None, None), Some(ty));
+        assert_eq!(wd.get_voxel_type(IVec3::new(33, 16, 32), None, None), Some(ty));
+        assert_eq!(wd.get_voxel_type(IVec3::new(30, 14, 30), None, None), Some(ty));
         // Voxel well outside the sphere — empty.
         assert_eq!(
-            wd.get_voxel_type(IVec3::new(50, 16, 50)),
+            wd.get_voxel_type(IVec3::new(50, 16, 50), None, None),
             Some(VoxelTypeId::EMPTY)
         );
     }
@@ -349,7 +374,7 @@ mod tests {
             for y in 4..=6 {
                 for z in 4..=6 {
                     let p = IVec3::new(x, y, z);
-                    around.push((p, wd.get_voxel_type(p)));
+                    around.push((p, wd.get_voxel_type(p, None, None)));
                 }
             }
         }
@@ -361,10 +386,11 @@ mod tests {
             1.0,
             VoxelTypeId(2),
             false,
+            None,
         );
         // Centre voxel got the target type.
         assert_eq!(
-            wd.get_voxel_type(IVec3::new(5, 5, 5)),
+            wd.get_voxel_type(IVec3::new(5, 5, 5), None, None),
             Some(VoxelTypeId(2)),
             "clicked voxel must be the target type"
         );
@@ -373,7 +399,7 @@ mod tests {
             if *p == IVec3::new(5, 5, 5) {
                 continue;
             }
-            let post = wd.get_voxel_type(*p);
+            let post = wd.get_voxel_type(*p, None, None);
             assert_eq!(
                 pre, &post,
                 "voxel at {p:?} changed unexpectedly: pre={pre:?} post={post:?} \
@@ -390,15 +416,15 @@ mod tests {
         let pos = Vec3::new(32.5, 16.5, 32.5);
         let radius = 3.0;
         let ty = VoxelTypeId(11);
-        cube_brush(&mut wd, pos, radius, ty, false);
+        cube_brush(&mut wd, pos, radius, ty, false, None);
         // Voxel at corner of the cube — (30,14,30): cheb = max(|30.5-32.5|,
         // |14.5-16.5|, |30.5-32.5|) = 2 < 3 → inside.
-        assert_eq!(wd.get_voxel_type(IVec3::new(30, 14, 30)), Some(ty));
+        assert_eq!(wd.get_voxel_type(IVec3::new(30, 14, 30), None, None), Some(ty));
         // Centre — definitely inside.
-        assert_eq!(wd.get_voxel_type(IVec3::new(32, 16, 32)), Some(ty));
+        assert_eq!(wd.get_voxel_type(IVec3::new(32, 16, 32), None, None), Some(ty));
         // Just outside — (29,14,30): cheb = 3 NOT < 3 → outside.
         assert_eq!(
-            wd.get_voxel_type(IVec3::new(29, 14, 30)),
+            wd.get_voxel_type(IVec3::new(29, 14, 30), None, None),
             Some(VoxelTypeId::EMPTY)
         );
     }
@@ -419,19 +445,19 @@ mod tests {
         }
         wd.set_voxels_batch(&seed);
         // Sanity — ground is type 1.
-        assert_eq!(wd.get_voxel_type(IVec3::new(6, 2, 6)), Some(VoxelTypeId(1)));
+        assert_eq!(wd.get_voxel_type(IVec3::new(6, 2, 6), None, None), Some(VoxelTypeId(1)));
         // Sanity — air above is empty.
         assert_eq!(
-            wd.get_voxel_type(IVec3::new(6, 4, 6)),
+            wd.get_voxel_type(IVec3::new(6, 4, 6), None, None),
             Some(VoxelTypeId::EMPTY)
         );
         // Paint a radius-4 sphere centred 1 voxel above the ground.
-        paint_brush(&mut wd, Vec3::new(6.5, 3.5, 6.5), 4.0, VoxelTypeId(7));
+        paint_brush(&mut wd, Vec3::new(6.5, 3.5, 6.5), 4.0, VoxelTypeId(7), None);
         // Ground voxel inside the sphere now type 7.
-        assert_eq!(wd.get_voxel_type(IVec3::new(6, 2, 6)), Some(VoxelTypeId(7)));
+        assert_eq!(wd.get_voxel_type(IVec3::new(6, 2, 6), None, None), Some(VoxelTypeId(7)));
         // Air voxel inside the sphere stays empty (Paint does NOT fill empty).
         assert_eq!(
-            wd.get_voxel_type(IVec3::new(6, 4, 6)),
+            wd.get_voxel_type(IVec3::new(6, 4, 6), None, None),
             Some(VoxelTypeId::EMPTY)
         );
     }
@@ -451,12 +477,12 @@ mod tests {
         }
         wd.set_voxels_batch(&seed);
         // Sanity — cube voxel is type 1.
-        assert_eq!(wd.get_voxel_type(IVec3::new(10, 10, 10)), Some(VoxelTypeId(1)));
+        assert_eq!(wd.get_voxel_type(IVec3::new(10, 10, 10), None, None), Some(VoxelTypeId(1)));
         // Erase with sphere centred on the cube.
-        sphere_brush(&mut wd, Vec3::new(10.5, 10.5, 10.5), 3.0, VoxelTypeId(0), true);
+        sphere_brush(&mut wd, Vec3::new(10.5, 10.5, 10.5), 3.0, VoxelTypeId(0), true, None);
         // Centre now empty.
         assert_eq!(
-            wd.get_voxel_type(IVec3::new(10, 10, 10)),
+            wd.get_voxel_type(IVec3::new(10, 10, 10), None, None),
             Some(VoxelTypeId::EMPTY)
         );
     }
@@ -475,7 +501,7 @@ mod tests {
         let pos = Vec3::new(40.0, 40.0, 40.0);
         let radius = 30.0;
         let ty = VoxelTypeId(9);
-        sphere_brush(&mut wd, pos, radius, ty, false);
+        sphere_brush(&mut wd, pos, radius, ty, false, None);
 
         // Chunk (2,2,2) flat index — should be UniformFull(9) state-encoded.
         let ci = 2 + 2 * 4 + 2 * 16;
@@ -514,7 +540,7 @@ mod tests {
         let pre = wd.chunks_cpu.clone();
         // Tiny sphere at corner — voxels around (4,4,4), radius 5. Only chunk
         // (0,0,0) and (slight reach) neighbour chunks get touched.
-        sphere_brush(&mut wd, Vec3::new(4.0, 4.0, 4.0), 5.0, VoxelTypeId(7), false);
+        sphere_brush(&mut wd, Vec3::new(4.0, 4.0, 4.0), 5.0, VoxelTypeId(7), false, None);
         // A far-away chunk (3,3,3) — definitely outside — must be untouched.
         let ci_far = 3 + 3 * 4 + 3 * 16;
         assert_eq!(

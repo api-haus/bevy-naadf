@@ -67,9 +67,15 @@ pub fn dump_diagnostics_on_p(
                             ray.origin.x, ray.origin.y, ray.origin.z,
                             ray.dir.x, ray.dir.y, ray.dir.z
                         );
+                        // streaming-v2 Phase 3c — diagnostics doesn't have
+                        // direct access to Residency/WorldDataSnapshot
+                        // resources via system params yet; pass None for now
+                        // (on streaming the press-P diagnostic will report
+                        // <miss> until a future enhancement threads them
+                        // through). Non-streaming presets unaffected.
                         let hit = world_data
                             .as_ref()
-                            .and_then(|wd| wd.ray_traversal(ray.origin, ray.dir));
+                            .and_then(|wd| wd.ray_traversal(ray.origin, ray.dir, None, None));
                         match hit {
                             None => buf.push_str("hit: <miss>\n"),
                             Some(hit) => {

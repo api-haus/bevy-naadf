@@ -1000,9 +1000,22 @@ pub fn e2e_driver(
                 // geometry through the framebuffer (large Δ); moving
                 // through an empty world shows sky on both frames (Δ near
                 // zero — regression signal).
+                // streaming-v2 Phase 3c — when `streaming_mouse_pick_mode`
+                // is set, the gate's own Update system
+                // (`apply_mouse_pick_and_capture_result`) fires the
+                // synthetic-cursor click at this same phase tick (it runs
+                // `.after(driver::e2e_driver)`); skip the oasis erase brush
+                // here to avoid a double-fire on the same WorldData.
+                let streaming_mouse_pick_mode = app_args
+                    .as_deref()
+                    .is_some_and(|a| a.streaming_mouse_pick_mode);
                 if vox_gpu_construction_mode {
                     let _ = &mut wd;
                     super::vox_gpu_construction::promote_camera_to_pose_b();
+                } else if streaming_mouse_pick_mode {
+                    // The mouse-pick gate's Update system handles the
+                    // dispatch. Just advance the phase machinery.
+                    let _ = &mut wd;
                 } else {
                     super::oasis_edit_visual::apply_erase_brush(&mut wd);
                 }
@@ -1085,11 +1098,28 @@ pub fn e2e_driver(
             }
         }
         E2ePhase::OasisAssert => {
+            // streaming-v2 Phase 3c (debt 1 resolution) — when the active
+            // gate is `StreamingMousePick`, dispatch the
+            // `Gate::assert` trait method instead of the
+            // oasis_edit_visual assertion. The mouse-pick gate routes
+            // through the OasisApplyEdit phase for the capture/dispatch
+            // flow but owns its own analytical assertion (ray_traversal hit
+            // + brush_fired) + a framebuffer-delta clause.
+            let streaming_mouse_pick_mode = app_args
+                .as_deref()
+                .is_some_and(|a| a.streaming_mouse_pick_mode);
             let before = oasis.before.take();
             let after = oasis.after.take();
             let result = match (before, after) {
                 (Some(a), Some(b)) => {
-                    if vox_gpu_construction_mode {
+                    if streaming_mouse_pick_mode {
+                        use super::gate::Gate;
+                        let gate = super::streaming_mouse_pick::StreamingMousePickGate;
+                        gate.assert(Some(&a), Some(&b))
+                            .map(|msg| {
+                                println!("e2e_render --streaming-mouse-pick: {msg}");
+                            })
+                    } else if vox_gpu_construction_mode {
                         super::vox_gpu_construction::assert_vox_gpu_construction_landed(
                             &a, &b,
                         )
@@ -1103,15 +1133,37 @@ pub fn e2e_driver(
                             })
                     }
                 }
-                _ => Err(
-                    "oasis-edit-visual: OasisAssert reached without both \
-                     framebuffers stashed (driver bug)"
-                        .to_string(),
-                ),
+                _ => {
+                    // streaming-v2 Phase 3c — for mouse-pick mode, fall through
+                    // to the gate's own assert even when framebuffers are
+                    // missing; the gate handles the missing-PNG case by
+                    // surfacing the analytical clause as the primary signal.
+                    if streaming_mouse_pick_mode {
+                        use super::gate::Gate;
+                        let gate = super::streaming_mouse_pick::StreamingMousePickGate;
+                        gate.assert(None, None)
+                            .map(|msg| {
+                                println!("e2e_render --streaming-mouse-pick: {msg}");
+                            })
+                    } else {
+                        Err(
+                            "oasis-edit-visual: OasisAssert reached without both \
+                             framebuffers stashed (driver bug)"
+                                .to_string(),
+                        )
+                    }
+                }
             };
             match &result {
                 Ok(()) => {
-                    if vox_gpu_construction_mode {
+                    if streaming_mouse_pick_mode {
+                        println!(
+                            "e2e_render: streaming-mouse-pick PASS — analytical \
+                             + framebuffer assertions green; \
+                             ray_traversal + WorldDataSnapshot READ-path \
+                             returned a hit AND the brush dispatched."
+                        );
+                    } else if vox_gpu_construction_mode {
                         println!(
                             "e2e_render: vox-gpu-construction PASS — \
                              {} warmup + {} post-promote wait frames; \

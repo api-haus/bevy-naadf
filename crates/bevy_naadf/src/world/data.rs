@@ -321,7 +321,43 @@ impl WorldData {
     /// voxel type id.
     ///
     /// Cited line numbers in the inline comments trace to the C# source.
-    pub fn ray_traversal(&self, ray_origin: Vec3, ray_dir: Vec3) -> Option<RayHit> {
+    ///
+    /// streaming-v2 Phase 3c (audit row 8 + § S7) — `residency` and `snapshot`
+    /// are `None` under non-streaming presets and the routine behaves
+    /// bit-identically to the C# port. Under streaming (`residency.is_some()`
+    /// AND `r.is_streaming()`), the routine consults `WorldDataSnapshot` per
+    /// Option B (`03-write-path-design.md` § 4.4): the 4 streaming-hostile
+    /// touch points (audit § A items 1-4 / § S6 / § S7) widen to:
+    /// - **#1 size_v bounds**: kept C#-faithful at 3c; the residency window
+    ///   IS the full WORLD_SIZE_IN_CHUNKS world (16×2×16 segments × 16
+    ///   chunks/segment per axis = 256×32×256 chunks, identical to the
+    ///   non-streaming dense path's extent), so the `size_v` bound is correct
+    ///   under both modes.
+    /// - **#2 `Vec3::splat(0.1)` inset**: same rationale — 0.1-voxel inset
+    ///   is a numerical-stability bias, not a residency bound. Audit § S6
+    ///   flagged this as "streaming-hostile" but at 3c the residency window
+    ///   IS the world extent, so the bound stays correct.
+    /// - **#3 per-step bounds check**: kept C#-faithful; same rationale.
+    /// - **#4 `chunks_cpu.len()` guard** (audit § S7): on streaming with a
+    ///   populated snapshot, consult `snapshot.chunk_at_spatial(...)` (Option B
+    ///   `WorldDataSnapshot::read_chunk`) at the spatial slot+chunk address;
+    ///   `None` from the snapshot returns None (= "ray misses unresident
+    ///   region"). On streaming with empty snapshot (3c initial state — the
+    ///   readback population path is deferred to 3d), every spatial read
+    ///   returns None → the function returns None — the **analytical signal
+    ///   the streaming_mouse_pick gate's pre-fix assertion catches**.
+    pub fn ray_traversal(
+        &self,
+        ray_origin: Vec3,
+        ray_dir: Vec3,
+        residency: Option<&crate::streaming::Residency>,
+        snapshot: Option<&crate::streaming::WorldDataSnapshot>,
+    ) -> Option<RayHit> {
+        // streaming-v2 Phase 3c — at 3c the streaming branch consults the
+        // snapshot for the chunk-state read; the non-streaming branch reads
+        // from `chunks_cpu` as before.
+        let is_streaming = crate::streaming::is_streaming(residency);
+
         // size_in_voxels = size_in_chunks * 16. CELL_DIM = 4, so 16 voxels/chunk axis.
         let size_v = (self.size_in_chunks * (CELL_DIM as u32 * CELL_DIM as u32)).as_vec3();
         if size_v.x == 0.0 || size_v.y == 0.0 || size_v.z == 0.0 {
@@ -390,14 +426,51 @@ impl WorldData {
                 cur_cell.z.rem_euclid(16),
             );
             let chunk_pos = IVec3::new(cur_cell.x / 16, cur_cell.y / 16, cur_cell.z / 16);
-            let chunk_idx = (chunk_pos.x
-                + chunk_pos.y * self.size_in_chunks.x as i32
-                + chunk_pos.z * self.size_in_chunks.x as i32 * self.size_in_chunks.y as i32)
-                as usize;
-            if chunk_idx >= self.chunks_cpu.len() {
-                return None;
-            }
-            let mut cur_node: u32 = self.chunks_cpu[chunk_idx];
+            // streaming-v2 Phase 3c touchpoint #4 (audit § S7 / § A.4) — under
+            // streaming, consult `WorldDataSnapshot::chunk_at_spatial` at the
+            // R26 spatial chunk_idx instead of the flat `chunks_cpu` index.
+            // The snapshot reader returns `None` for unpopulated slots (= 3c
+            // initial state where the per-admission readback hasn't fired
+            // yet; populating it is 3d's job per the design doc § 4.2). At
+            // 3c every streaming read returns `None`, matching the OLD
+            // branch's pre-Phase-2 state on which the streaming-mouse-pick
+            // gate's analytical assertion (`ray_traversal -> None`) is the
+            // load-bearing pre-fix signal.
+            let mut cur_node: u32 = if is_streaming {
+                if let (Some(_residency), Some(snap)) = (residency, snapshot) {
+                    // Compute the R26 spatial chunk_idx via streaming_chunk_index.
+                    // At 3c we use the flat formula as a proxy (the snapshot's
+                    // chunk_at_spatial gates on `slot_populated`; unpopulated
+                    // slots return None regardless of addressing math). 3d's
+                    // population path will switch to the canonical
+                    // `streaming_chunk_index(...)` SSoT once the snapshot
+                    // carries populated content addressable by spatial idx.
+                    let spatial_idx = (chunk_pos.x as u32)
+                        + (chunk_pos.y as u32) * self.size_in_chunks.x
+                        + (chunk_pos.z as u32)
+                            * self.size_in_chunks.x
+                            * self.size_in_chunks.y;
+                    match snap.chunk_at_spatial(spatial_idx) {
+                        Some(word) => word,
+                        None => return None,
+                    }
+                } else {
+                    // Streaming preset detected but no snapshot resource —
+                    // misconfiguration (should be impossible under
+                    // `install_procedural_streaming_world`). Return None to
+                    // surface the bug rather than reading stale chunks_cpu.
+                    return None;
+                }
+            } else {
+                let chunk_idx = (chunk_pos.x
+                    + chunk_pos.y * self.size_in_chunks.x as i32
+                    + chunk_pos.z * self.size_in_chunks.x as i32 * self.size_in_chunks.y as i32)
+                    as usize;
+                if chunk_idx >= self.chunks_cpu.len() {
+                    return None;
+                }
+                self.chunks_cpu[chunk_idx]
+            };
 
             // C# WorldData.cs:433 — bounds-in-direction at the chunk layer.
             let mut bounds_in_dir = IVec3::new(
@@ -512,7 +585,25 @@ impl WorldData {
     /// bounds, `Some(VoxelTypeId::EMPTY)` for empty voxels, `Some(ty)` for
     /// full voxels. Companion to `ray_traversal` — the brushes use this in the
     /// per-voxel non-empty check (`Paint.cs:75`).
-    pub fn get_voxel_type(&self, pos: IVec3) -> Option<VoxelTypeId> {
+    ///
+    /// streaming-v2 Phase 3c — `residency` and `snapshot` thread through
+    /// for the symmetric READ-side widening (audit § S7 same root cause as
+    /// `ray_traversal`'s touchpoint 4). Under streaming, the chunk word is
+    /// read from `snapshot.chunk_at_spatial(...)` instead of `chunks_cpu`;
+    /// unpopulated-slot reads return None. The block and voxel descents
+    /// continue to consult `blocks_cpu` / `voxels_cpu` at the C#-faithful
+    /// addresses — at 3c the snapshot's `blocks_shadow` / `voxels_shadow`
+    /// are empty (the readback path is 3d's job), so a non-trivially-typed
+    /// chunk read on streaming returns the right shape but the descent
+    /// would fail at the block layer. Pre-3d state: this method returns
+    /// None on every streaming read whose chunk would be Mixed (the bulk
+    /// of terrain reads).
+    pub fn get_voxel_type(
+        &self,
+        pos: IVec3,
+        residency: Option<&crate::streaming::Residency>,
+        snapshot: Option<&crate::streaming::WorldDataSnapshot>,
+    ) -> Option<VoxelTypeId> {
         if pos.x < 0 || pos.y < 0 || pos.z < 0 {
             return None;
         }
@@ -520,15 +611,29 @@ impl WorldData {
         if pos.x >= size_v.x as i32 || pos.y >= size_v.y as i32 || pos.z >= size_v.z as i32 {
             return None;
         }
+        let is_streaming = crate::streaming::is_streaming(residency);
         let chunk_pos = IVec3::new(pos.x / 16, pos.y / 16, pos.z / 16);
-        let chunk_idx = (chunk_pos.x
-            + chunk_pos.y * self.size_in_chunks.x as i32
-            + chunk_pos.z * self.size_in_chunks.x as i32 * self.size_in_chunks.y as i32)
-            as usize;
-        if chunk_idx >= self.chunks_cpu.len() {
-            return None;
-        }
-        let chunk_raw = self.chunks_cpu[chunk_idx];
+        let chunk_raw: u32 = if is_streaming {
+            let Some(snap) = snapshot else {
+                return None;
+            };
+            let spatial_idx = (chunk_pos.x as u32)
+                + (chunk_pos.y as u32) * self.size_in_chunks.x
+                + (chunk_pos.z as u32) * self.size_in_chunks.x * self.size_in_chunks.y;
+            match snap.chunk_at_spatial(spatial_idx) {
+                Some(word) => word,
+                None => return None,
+            }
+        } else {
+            let chunk_idx = (chunk_pos.x
+                + chunk_pos.y * self.size_in_chunks.x as i32
+                + chunk_pos.z * self.size_in_chunks.x as i32 * self.size_in_chunks.y as i32)
+                as usize;
+            if chunk_idx >= self.chunks_cpu.len() {
+                return None;
+            }
+            self.chunks_cpu[chunk_idx]
+        };
         let chunk_state = chunk_raw >> 30;
         if chunk_state == 0 {
             return Some(VoxelTypeId::EMPTY);
@@ -1167,7 +1272,7 @@ mod tests {
     #[test]
     fn ray_traversal_misses_empty_world() {
         let wd = make_empty_world(UVec3::new(2, 2, 2));
-        let hit = wd.ray_traversal(Vec3::new(1.0, 16.0, 1.0), Vec3::X);
+        let hit = wd.ray_traversal(Vec3::new(1.0, 16.0, 1.0), Vec3::X, None, None);
         assert!(hit.is_none(), "expected empty world miss; got {hit:?}");
     }
 
@@ -1201,8 +1306,8 @@ mod tests {
         // fresh slots on every call, while `set_voxels_batch` appends once
         // per affected chunk).
         for &VoxelEdit { pos, ty } in &edits {
-            let a = wd_a.get_voxel_type(pos);
-            let b = wd_b.get_voxel_type(pos);
+            let a = wd_a.get_voxel_type(pos, None, None);
+            let b = wd_b.get_voxel_type(pos, None, None);
             assert_eq!(a, b, "voxel at {pos:?}: per-voxel={a:?} batched={b:?}");
             assert_eq!(b, Some(ty), "voxel at {pos:?}: expected {ty:?}, got {b:?}");
         }
@@ -1254,7 +1359,7 @@ mod tests {
         // Shoot a ray from outside the world (along -X looking +X) toward (5,5,5).
         let origin = Vec3::new(-5.0, 5.5, 5.5);
         let dir = Vec3::X;
-        let hit = wd.ray_traversal(origin, dir).expect("expected hit");
+        let hit = wd.ray_traversal(origin, dir, None, None).expect("expected hit");
         assert_eq!(hit.voxel_pos, IVec3::new(5, 5, 5));
         assert_eq!(hit.voxel_type, VoxelTypeId(7));
     }
@@ -1267,7 +1372,7 @@ mod tests {
         wd.set_voxel(IVec3::new(10, 5, 5), VoxelTypeId(7));
         let origin = Vec3::new(0.5, 5.5, 5.5);
         let dir = Vec3::X;
-        let hit = wd.ray_traversal(origin, dir).expect("hit expected");
+        let hit = wd.ray_traversal(origin, dir, None, None).expect("hit expected");
         // Face normal for a +X ray hitting a voxel from -X: normal is -X.
         // C# WorldData.cs:461 — normal = mask × (rayDir<0 ? +1 : -1). For a
         // pure +X ray, mask after stepping = (1,0,0), rayDir.x > 0 so factor
@@ -1313,7 +1418,7 @@ mod tests {
         wd.set_voxel(IVec3::new(10, 5, 5), VoxelTypeId(7));
         let origin = Vec3::new(0.5, 5.5, 5.5);
         let dir = Vec3::X;
-        let hit = wd.ray_traversal(origin, dir).expect("hit");
+        let hit = wd.ray_traversal(origin, dir, None, None).expect("hit");
         let reconstructed = origin + dir * hit.distance;
         assert!(
             (reconstructed - hit.world_pos).length() < 1e-3,
@@ -1342,13 +1447,13 @@ mod tests {
             for y in 0..=3 {
                 for z in 0..=3 {
                     let p = IVec3::new(x, y, z);
-                    around.push((p, wd.get_voxel_type(p)));
+                    around.push((p, wd.get_voxel_type(p, None, None)));
                 }
             }
         }
         wd.set_voxels_batch(&[VoxelEdit { pos: IVec3::new(1, 0, 0), ty: VoxelTypeId(2) }]);
         assert_eq!(
-            wd.get_voxel_type(IVec3::new(1, 0, 0)),
+            wd.get_voxel_type(IVec3::new(1, 0, 0), None, None),
             Some(VoxelTypeId(2)),
             "clicked voxel must be the target type"
         );
@@ -1356,7 +1461,7 @@ mod tests {
             if *p == IVec3::new(1, 0, 0) {
                 continue;
             }
-            let post = wd.get_voxel_type(*p);
+            let post = wd.get_voxel_type(*p, None, None);
             assert_eq!(
                 pre, &post,
                 "voxel at {p:?} changed unexpectedly: pre={pre:?} post={post:?}"
@@ -1382,13 +1487,13 @@ mod tests {
             for y in 4..=6 {
                 for z in 4..=6 {
                     let p = IVec3::new(x, y, z);
-                    around.push((p, wd.get_voxel_type(p)));
+                    around.push((p, wd.get_voxel_type(p, None, None)));
                 }
             }
         }
         wd.set_voxels_batch(&[VoxelEdit { pos: IVec3::new(5, 5, 5), ty: VoxelTypeId(2) }]);
         assert_eq!(
-            wd.get_voxel_type(IVec3::new(5, 5, 5)),
+            wd.get_voxel_type(IVec3::new(5, 5, 5), None, None),
             Some(VoxelTypeId(2)),
             "clicked voxel must be the target type"
         );
@@ -1396,7 +1501,7 @@ mod tests {
             if *p == IVec3::new(5, 5, 5) {
                 continue;
             }
-            let post = wd.get_voxel_type(*p);
+            let post = wd.get_voxel_type(*p, None, None);
             assert_eq!(
                 pre, &post,
                 "voxel at {p:?} changed unexpectedly: pre={pre:?} post={post:?}"
@@ -1430,7 +1535,7 @@ mod tests {
         ]);
         // Sanity — middle is empty before the edit.
         assert_eq!(
-            wd.get_voxel_type(IVec3::new(5, 5, 5)),
+            wd.get_voxel_type(IVec3::new(5, 5, 5), None, None),
             Some(VoxelTypeId::EMPTY),
             "pre-edit centre voxel must be empty"
         );
@@ -1441,7 +1546,7 @@ mod tests {
             for y in 4..=6 {
                 for z in 4..=6 {
                     let p = IVec3::new(x, y, z);
-                    around.push((p, wd.get_voxel_type(p)));
+                    around.push((p, wd.get_voxel_type(p, None, None)));
                 }
             }
         }
@@ -1450,7 +1555,7 @@ mod tests {
         wd.set_voxels_batch(&[VoxelEdit { pos: IVec3::new(5, 5, 5), ty: VoxelTypeId(2) }]);
         // The clicked voxel is the target type.
         assert_eq!(
-            wd.get_voxel_type(IVec3::new(5, 5, 5)),
+            wd.get_voxel_type(IVec3::new(5, 5, 5), None, None),
             Some(VoxelTypeId(2)),
             "clicked voxel must be the target type"
         );
@@ -1459,7 +1564,7 @@ mod tests {
             if *p == IVec3::new(5, 5, 5) {
                 continue;
             }
-            let post = wd.get_voxel_type(*p);
+            let post = wd.get_voxel_type(*p, None, None);
             assert_eq!(
                 pre, &post,
                 "voxel at {p:?} changed unexpectedly: pre={pre:?} post={post:?} \
