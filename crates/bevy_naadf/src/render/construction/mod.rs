@@ -303,27 +303,6 @@ pub struct ConstructionGpu {
     // load-bearing.
     pub cpu_mirror_readback: CpuMirrorReadback,
 
-    // === streaming-v2 Phase 3b — window indirection buffer ====================
-    /// streaming-v2 Phase 3b — `window_indirection` GPU storage buffer.
-    ///
-    /// Sized to `WORLD_SIZE_IN_SEGMENTS.x * y * z = 512` u32s under the
-    /// streaming preset; `None` under non-streaming. When `Some`, the buffer
-    /// is bound at `@group(0) @binding(8)` of `construction_world_layout` (and
-    /// the equivalent slot of the render-side `world_layout`) and consumed by
-    /// the WGSL `streaming_chunk_index*` SSoT helpers.
-    ///
-    /// **Coexistence with 3a's `WorldGpu::window_indirection_placeholder`:**
-    /// the placeholder (1-u32 buffer at the world bind group's binding 8)
-    /// keeps the non-streaming bind group valid. This `Option` becomes `Some`
-    /// when the streaming preset is active; `streaming::noise_dispatch::
-    /// upload_window_indirection` writes the 512-u32 indirection table here
-    /// every frame from `StreamingExtractRender::window_indirection`.
-    ///
-    /// The buffer allocation happens lazily in `prepare_construction` (or in
-    /// the streaming install path) once `Residency` is detected; non-streaming
-    /// presets leave this `None` and the placeholder takes over.
-    pub window_indirection_buffer: Option<Buffer>,
-
     // === streaming-v2 Phase 3c-tail-A — noise_terrain dispatch (sibling of W5) ==
     /// streaming-v2 Phase 3c-tail-A — `NoiseTerrainParams` uniform (96 B,
     /// `streaming/noise_dispatch.rs::NoiseTerrainParams`). One buffer,
@@ -1269,36 +1248,13 @@ pub fn prepare_construction(
             bind_groups.construction_noise_terrain = None;
         }
 
-        // (2.5) streaming-v2 Phase 3c-tail-A —
-        // `window_indirection_buffer` (`02c-design-windowed-slot-map.md`
-        // § D). Fixed 2 KB `array<u32, 512>` table; allocated ONLY on the
-        // streaming preset (the static preset's `chunks` layout is flat
-        // absolute-coord — `streaming_active = 0` short-circuits the
-        // indirection read).
-        if streaming_active && gpu.window_indirection_buffer.is_none() {
-            const WINDOW_INDIRECTION_CAPACITY: u64 = 512;
-            let buf = render_device.create_buffer(&BufferDescriptor {
-                label: Some("naadf_streaming_window_indirection"),
-                size: WINDOW_INDIRECTION_CAPACITY * 4, // 2048 B.
-                usage: BufferUsages::STORAGE
-                    | BufferUsages::COPY_DST
-                    | BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            // Initialise to EMPTY_SLOT (0xFFFFFFFFu) — the first extract
-            // overwrites this with the live indirection table.
-            let zero: Vec<u32> =
-                vec![crate::streaming::EMPTY_SLOT; WINDOW_INDIRECTION_CAPACITY as usize];
-            render_queue.write_buffer(&buf, 0, bytemuck::cast_slice(&zero));
-            gpu.window_indirection_buffer = Some(buf);
-            // Force rebuild of every bind group that binds the indirection
-            // buffer (renderer-side world, construction_world,
-            // construction_bounds_world) so they pick up the production
-            // buffer instead of the placeholder.
-            gpu.world_bind_group_has_entities = false;
-            bind_groups.construction_world = None;
-            bind_groups.construction_bounds_world = None;
-        }
+        // streaming-v2 Phase 3d (always-streaming reframing, 2026-05-21)
+        // — the former sub-block (2.5) `window_indirection_buffer` alloc
+        // is gone. The 512-u32 indirection table was never actually
+        // consulted by any shader at runtime (the producer wrote `chunks`
+        // at flat-spatial positions and the renderer read them at the
+        // same positions); per user directive "the app is always
+        // streaming, there is no going back" the dead-weight is dropped.
 
         // (3) Build the noise-terrain bind group when missing AND both
         // bindings exist.
@@ -1658,14 +1614,8 @@ pub fn prepare_construction(
                     hmap.as_entire_buffer_binding(),
                     params.as_entire_buffer_binding(),
                     coeffs.as_entire_buffer_binding(),
-                    // streaming-v2 Phase 3a — `window_indirection` placeholder.
-                    // The streaming preset (3b) rebuilds with the residency's
-                    // 512-u32 indirection table; non-streaming presets bind
-                    // the 1-u32 placeholder + the WGSL `arrayLength(...) <= 1u`
-                    // gate short-circuits to flat-coord reads.
-                    world_gpu
-                        .window_indirection_placeholder
-                        .as_entire_buffer_binding(),
+                    // streaming-v2 Phase 3d (always-streaming reframing,
+                    // 2026-05-21) — slot 8 `window_indirection` gone.
                 )),
             );
             bind_groups.construction_world = Some(bg);

@@ -82,14 +82,51 @@ From `00-reuse-audit.md` § CC-1: the D-checkpoint refactor (D1–D8 + aadf data
 
 ## 6. Approved deliberate divergences (faithful-port-rule exemptions)
 
+**Note (Phase 3d, 2026-05-21 — always-streaming reframing):** Per user
+directive "we are not supposed to introduce a streaming vs non-streaming
+modes to our app. the app is always streaming, there is no going back."
+the dual-mode runtime mode-gating infrastructure was dropped as dead code
+in Phase 3d (see `04-impl-3d.md`):
+
+- `GpuWorldMeta::streaming_active` removed (slot reverts to `_pad0`); the
+  WGSL `streaming_chunk_index` branch in `world_data.wgsl` is gone (the
+  helpers + binding 8 in `world_data.wgsl` were unreferenced anyway).
+- `world_change.wgsl::streaming_chunk_index_wc` and
+  `chunk_calc.wgsl::streaming_chunk_index_cc` collapsed to thin flat-coord
+  SSoT shims; the `arrayLength(&window_indirection) <= 1u` short-circuit +
+  the binding 8 declaration removed from all three WGSL files +
+  `world_layout` / `construction_world_layout`.
+- `ConstructionGpu::window_indirection_buffer` field + its alloc sub-block
+  in `prepare_construction` dropped (the 512-u32 indirection table was
+  never consulted by any shader at runtime).
+- `WorldGpu::window_indirection_placeholder` field + every validation-
+  harness `gpu_window_indirection` placeholder removed.
+- `streaming::upload_window_indirection` system + its registration in
+  `StreamingPlugin::build` dropped.
+- The W2 invariant ("CPU mirror stays empty under streaming") is
+  **relaxed**: under always-streaming the CPU mirror lazy-extends to full
+  chunk-extent on first edit so the WRITE-path's Stage A/C arena
+  bookkeeping (hash-dedup + block-slot allocation) works as on
+  non-streaming presets. Reads of pre-edit content still go through the
+  snapshot (Option B).
+- The `Residency::is_streaming(&self) -> bool` predicate + free
+  `streaming::is_streaming(opt: Option<&Residency>)` helper persist as
+  semantically valid under always-streaming (= "this entity has a
+  residency window").
+- Per-preset install gating (`prepare_construction`'s
+  `noise_dispatch_active = streaming_active || static_active` local
+  variable) is **not runtime mode-gating** and persists. `GridPreset`
+  variants (`Default` / `Vox` / `Empty` / `WebSkybox` /
+  `ProceduralStreaming`) remain as install paths.
+
 Per Step 4 Q&A 2026-05-21, the user explicitly approved these divergences from the old `feat/streaming-world` branch (= the C# faithful port). Document each one in the phase deliverable that lands it.
 
 1. **`Gate` trait adoption.** Each streaming e2e gate implements `e2e::gate::Gate` rather than copy-paste `apply_streaming_*_defaults` overlay + driver-branch nested-if pattern from old branch. Audit recommends per row 13.
-2. **`Residency::is_streaming(&self) -> bool` SSoT** + free `streaming::is_streaming(opt: Option<&Residency>) -> bool` for `Option` callers. Replaces old branch's six inline copies of `residency.is_some_and(|r| r.window.capacity() > 1)`. Audit recommends per row 4 + § S4.
+2. **`Residency::is_streaming(&self) -> bool` SSoT** + free `streaming::is_streaming(opt: Option<&Residency>) -> bool` for `Option` callers. Replaces old branch's six inline copies of `residency.is_some_and(|r| r.window.capacity() > 1)`. Audit recommends per row 4 + § S4. **Phase 3d note:** semantically valid under always-streaming (= "this entity has a residency window"); kept.
 3. **`world_size.rs` SSoT consumption** for `WORLD_SIZE_IN_SEGMENTS`, `WORLD_SIZE_IN_CHUNKS`, `WORLD_SIZE_IN_VOXELS`, `WORLD_GEN_SEGMENT_SIZE_IN_GROUPS`. Replaces old branch's hard-coded duplicates. Audit recommends per row 21 + § S3.
 4. **`pick_and_dispatch_brush` pure helper extraction in `editor/mod.rs`** — preserves design canon from Phase A as a structural fix for the synthetic-cursor injection problem. Audit recommends per row 7.
-5. **W2 invariant docblock re-add at `render/construction/extract.rs:~90`** — preserves design-canon discoverability the prior orchestrations relied on. Audit recommends per row 6.
-6. **WRITE-path semantics: S1 A/B/C** — chosen by Phase 2 hard gate; the chosen option IS a deliberate divergence regardless of which one wins.
+5. **W2 invariant docblock re-add at `render/construction/extract.rs:~90`** — **Phase 3d amends:** the invariant statement now reads "under always-streaming the CPU mirror is lazy-extended on first edit; pre-edit content is read through `WorldDataSnapshot`". The docblock location is kept as the design-canon discoverability anchor.
+6. **WRITE-path semantics: Option B (snapshot resource).** Chosen by Phase 2 architect; landed in 3d. `aadf/edit.rs::build_chunk_edit_window_from_world` takes `Option<&WorldDataSnapshot>` and decodes the pre-edit 2048-u32 window from the snapshot under always-streaming; `world/data.rs::set_voxels_batch` / `set_chunks_uniform_batch` take the snapshot, lazy-extend `chunks_cpu` to full extent on first edit, and read `old_state` from the snapshot. Stage B (free old voxel slots) is suppressed under streaming because the old block_ptr references the GPU's allocation, not a CPU-side blocks_cpu offset.
 
 Not approved (faithful-port rule still binding):
 - CLI surface: stay with main's inline if-ladder pattern; do NOT lift `cli.rs` from old branch. Per Step 4 Q&A + audit row 11 + § S9.

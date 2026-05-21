@@ -386,14 +386,96 @@ pub fn build_chunk_edit_window_solid_type(ty: u16) -> Vec<u32> {
 ///     - `Empty` / uniform → flat fill the 32 u32s with the matching voxel
 ///       value (empty = 0, uniform full = packed `ty | flag`).
 ///     - `Mixed(voxel_ptr)` → copy the 32 u32s from `voxels_cpu[voxel_ptr..voxel_ptr+32]`.
+///
+/// streaming-v2 Phase 3d (always-streaming reframing, 2026-05-21) — under the
+/// streaming preset the W2 invariant keeps `chunks_cpu` / `blocks_cpu` /
+/// `voxels_cpu` empty for unedited chunks; the GPU-generated terrain content
+/// for the touched slot lives in the [`WorldDataSnapshot`] resource
+/// (Option B per `03-write-path-design.md` § 4). When `snapshot` is
+/// `Some(...)`, the rebuild reads the chunk-state word via
+/// `chunk_at_spatial(chunk_idx_spatial)` and descends to blocks/voxels via
+/// the snapshot's flat-index readers (`blocks_flat` / `voxels_flat`),
+/// matching the producer's cursor-allocated `block_base` / `voxel_base`
+/// pointer addressing (NOT the spatial-chunk addressing that the
+/// `block_at_spatial` / `voxel_pair_at_spatial` helpers use — see
+/// `04-impl-3c-tail-C.md` § 4.2 + § 7 Decision 3).
+///
+/// When `snapshot` is `Some(...)` and the requested slot is unpopulated
+/// (= unresident, or readback hasn't fired yet) the function returns an
+/// all-zero window — equivalent to "treat as Empty terrain", which is the
+/// correct semantic for a not-yet-resident chunk.
 pub fn build_chunk_edit_window_from_world(
     chunks_cpu: &[u32],
     blocks_cpu: &[u32],
     voxels_cpu: &[u32],
+    snapshot: Option<&crate::streaming::WorldDataSnapshot>,
     chunk_idx: usize,
+    chunk_idx_spatial: u32,
 ) -> Vec<u32> {
     let mut out = vec![0u32; 2048];
-    let chunk_raw = chunks_cpu[chunk_idx];
+
+    // streaming-v2 Phase 3d — snapshot-aware branch (Option B). When a
+    // snapshot is wired, route the pre-edit window decode through it; the
+    // CPU mirror stays empty under always-streaming.
+    if let Some(snap) = snapshot {
+        let chunk_raw = match snap.chunk_at_spatial(chunk_idx_spatial) {
+            Some(word) => word,
+            None => return out, // unpopulated slot → all-zero window.
+        };
+        let chunk_state = chunk_raw >> 30;
+        if chunk_state == 0 {
+            return out;
+        }
+        if chunk_state == 1 {
+            let ty = (chunk_raw & 0x7FFF) as u16;
+            let payload = ((ty & VOXEL_PAYLOAD_MASK) as u32) | (VOXEL_FULL_FLAG as u32);
+            let packed = payload | (payload << 16);
+            for v in out.iter_mut() {
+                *v = packed;
+            }
+            return out;
+        }
+        // Mixed chunk — walk 64 blocks via the snapshot's flat-index reader.
+        // The GPU producer's `apply_block_change` writes blocks at
+        // cursor-allocated `block_base` pointers stored in the chunk state's
+        // low 30 bits; descend through `blocks_flat(block_base + b)`.
+        let block_base = (chunk_raw & 0x3FFF_FFFF) as usize;
+        for b in 0..CELL_CHILDREN {
+            let block_raw = match snap.blocks_flat(block_base + b) {
+                Some(word) => word,
+                None => continue, // pointer past readback's capped allocation.
+            };
+            let block_state = block_raw >> 30;
+            let block_window_base = b * 32;
+
+            if block_state == 0 {
+                continue;
+            }
+            if block_state == 1 {
+                let ty = (block_raw & 0x7FFF) as u16;
+                let payload = ((ty & VOXEL_PAYLOAD_MASK) as u32) | (VOXEL_FULL_FLAG as u32);
+                let packed = payload | (payload << 16);
+                for i in 0..32 {
+                    out[block_window_base + i] = packed;
+                }
+                continue;
+            }
+            // Mixed block — copy 32 packed u32s from `voxels_shadow` at the
+            // voxel ptr (= `voxel_base` in the producer's cursor scheme).
+            let voxel_base = (block_raw & 0x3FFF_FFFF) as usize;
+            for i in 0..32 {
+                out[block_window_base + i] =
+                    snap.voxels_flat(voxel_base + i).unwrap_or(0);
+            }
+        }
+        return out;
+    }
+
+    // Non-snapshot (always-streaming default for tests that pass None +
+    // legacy / oracle / batch_oracle paths) — original flat-index decode
+    // against `chunks_cpu` / `blocks_cpu` / `voxels_cpu`. Behaviour is
+    // verbatim pre-3d when `chunk_idx < chunks_cpu.len()`.
+    let chunk_raw = chunks_cpu.get(chunk_idx).copied().unwrap_or(0);
     let chunk_state = chunk_raw >> 30;
 
     if chunk_state == 0 {
@@ -788,7 +870,7 @@ mod tests {
     #[test]
     fn build_window_empty_chunk_is_zeros() {
         let chunks_cpu = vec![0u32]; // ChunkCell::Empty(Aadf6::ZERO).encode() == 0
-        let window = build_chunk_edit_window_from_world(&chunks_cpu, &[], &[], 0);
+        let window = build_chunk_edit_window_from_world(&chunks_cpu, &[], &[], None, 0, 0);
         assert_eq!(window.len(), 2048);
         assert!(window.iter().all(|&v| v == 0));
     }

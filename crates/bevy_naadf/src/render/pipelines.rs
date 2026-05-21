@@ -438,12 +438,11 @@ impl FromWorld for NaadfPipelines {
                     storage_buffer_read_only_sized(false, None), // entity_chunk_instances: array<EntityChunkInstance>
                     storage_buffer_read_only_sized(false, None), // entity_voxel_data: array<u32>
                     storage_buffer_read_only_sized(false, None), // entity_instances_history: array<vec4<u32>>
-                    // streaming-v2 Phase 3a — window_indirection (read-only).
-                    // 512-u32 indirection table on the streaming preset (3b);
-                    // 1-u32 placeholder on every non-streaming preset. The
-                    // WGSL `streaming_chunk_index` SSoT gates on
-                    // `world_meta.streaming_active == 0u` to skip the read.
-                    storage_buffer_read_only_sized(false, None), // window_indirection: array<u32>
+                    // streaming-v2 Phase 3d (always-streaming reframing,
+                    // 2026-05-21) — `window_indirection` (slot 8) is gone;
+                    // the dual-mode mode-gate it served is dead code and
+                    // the renderer reads `chunks` at flat-spatial positions
+                    // unconditionally.
                 ),
             ),
         );

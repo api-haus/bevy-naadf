@@ -68,7 +68,7 @@ pub use noise_dispatch::{
     push_pending_admissions, push_pending_readback,
     queue_noise_terrain_pipeline, queue_noise_terrain_pipeline_with_handle,
     seed_noise_terrain_shader, clear_streaming_bound_slots,
-    upload_window_indirection, NoiseTerrainParams, SnapshotPopulationBatch,
+    NoiseTerrainParams, SnapshotPopulationBatch,
     StreamingExtractRender, StreamingShaderHandle, NOISE_TERRAIN_SHADER_PATH,
     NOISE_TERRAIN_SHADER_SRC,
 };
@@ -510,23 +510,19 @@ impl Plugin for StreamingPlugin {
                 crate::render::construction::populate_streaming_snapshot_from_gpu_producer
                     .after(extract_streaming_state),
             )
-            // Phase 2.6 — upload the WindowedSlotMap indirection buffer
-            // to the GPU each frame the streaming preset is active. Runs in
-            // `Render::Queue` (after the ExtractSchedule populates
-            // `StreamingExtractRender.window_indirection`, before the producer
-            // node consumes the renderer's chunks bind group).
-            .add_systems(
-                Render,
-                upload_window_indirection.in_set(RenderSystems::Queue),
-            )
+            // streaming-v2 Phase 3d (always-streaming reframing,
+            // 2026-05-21) — the former `upload_window_indirection` system
+            // is dropped (the indirection table was never consulted by any
+            // shader at runtime).
+            //
             // streaming-world Phase 2.12 (`02e-design-phase-2-12.md` § B,
             // MUST-1) — zero `chunks_buffer` slot regions the same frame
             // their indirection-table entry rebound. Runs in
-            // `Render::Queue` alongside `upload_window_indirection`; both
-            // must complete before the `naadf_gpu_producer_node` (in
-            // `Core3d::PostProcess`) consumes the world bind group.
-            // Forecloses the ghost-of-old-terrain bug at the indirection
-            // race level (`03p-diagnosis-remaining-bugs.md` § Bug 1).
+            // `Render::Queue`; must complete before the
+            // `naadf_gpu_producer_node` (in `Core3d::PostProcess`)
+            // consumes the world bind group. Forecloses the ghost-of-old-
+            // terrain bug at the indirection race level
+            // (`03p-diagnosis-remaining-bugs.md` § Bug 1).
             .add_systems(
                 Render,
                 clear_streaming_bound_slots.in_set(RenderSystems::Queue),

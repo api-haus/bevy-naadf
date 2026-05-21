@@ -1070,40 +1070,15 @@ pub fn extract_streaming_state(
 
 
 // -----------------------------------------------------------------------------
-// Phase 2.6 — per-frame GPU upload of the window indirection table.
+// streaming-v2 Phase 3d (always-streaming reframing, 2026-05-21) — the
+// former Phase 2.6 `upload_window_indirection` system is dropped. The
+// indirection-table GPU buffer was never actually consulted by any shader
+// at runtime, so the per-frame `write_buffer` was dead work. The CPU-side
+// `StreamingExtractRender::window_indirection` mirror is retained because
+// the producer's `pop_admissions_batch_generation_validated` still uses it
+// for admission validation (Layer 2 of the three-layer pop validation
+// chain).
 // -----------------------------------------------------------------------------
-
-/// Render-app `Render::Queue` system — write the
-/// [`StreamingExtractRender::window_indirection`] bytes into the GPU buffer
-/// `ConstructionGpu::window_indirection_buffer` (allocated in
-/// `prepare_construction` on the first streaming-active frame).
-///
-/// Runs in `Render::Queue` so the write_buffer call happens BEFORE the
-/// producer node consumes the bind group (the renderer-side world bind
-/// group binds the same buffer at `@group(0) @binding(8)`).
-///
-/// Per `docs/orchestrate/streaming-world/02c-design-windowed-slot-map.md` § D6
-/// — dedicated upload system, separate from `prepare_construction`'s
-/// allocation site.
-pub fn upload_window_indirection(
-    gpu: Option<bevy::prelude::Res<crate::render::construction::ConstructionGpu>>,
-    streaming_extract: Option<bevy::prelude::Res<StreamingExtractRender>>,
-    render_queue: bevy::prelude::Res<RenderQueue>,
-) {
-    let (Some(gpu), Some(s)) = (gpu, streaming_extract) else {
-        return;
-    };
-    if !s.streaming_mode_active {
-        return;
-    }
-    if s.window_indirection.is_empty() {
-        return;
-    }
-    let Some(buf) = gpu.window_indirection_buffer.as_ref() else {
-        return;
-    };
-    render_queue.write_buffer(buf, 0, bytemuck::cast_slice(&s.window_indirection));
-}
 
 // -----------------------------------------------------------------------------
 // streaming-world Phase 2.12 — clear-on-bind chunks_buffer system

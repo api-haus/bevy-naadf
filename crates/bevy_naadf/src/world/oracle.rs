@@ -71,11 +71,17 @@ pub(crate) fn set_voxel(world: &mut WorldData, pos: IVec3, ty: VoxelTypeId) {
     }
     // Decode the existing chunk's voxels into an edit window, set the
     // voxel, re-encode through `process_edit_batch`.
+    //
+    // Oracle path — no snapshot consultation (oracle is the bit-exact
+    // CPU-mirror-only reference path; matches the pre-streaming-v2
+    // behaviour verbatim).
     let mut window = crate::aadf::edit::build_chunk_edit_window_from_world(
         &world.chunks_cpu,
         &world.blocks_cpu,
         &world.voxels_cpu,
+        None,
         chunk_idx,
+        chunk_idx as u32,
     );
     crate::aadf::edit::set_voxel_in_window(&mut window, voxel_in_chunk, ty.raw());
     // Run the edit batch with cursors starting at the end of the existing
@@ -196,7 +202,9 @@ pub(crate) fn set_voxels_batch_oracle(world: &mut WorldData, edits: &[VoxelEdit]
             &world.chunks_cpu,
             &world.blocks_cpu,
             &world.voxels_cpu,
+            None,
             chunk_idx,
+            chunk_idx as u32,
         );
         window_slice.copy_from_slice(&decoded);
         for (voxel_in_chunk, ty) in per_chunk_edits {

@@ -649,18 +649,6 @@ mod tests {
             mapped_at_creation: false,
         });
         let coeffs_buf = mk_storage("w2_coeffs", 1);
-        // streaming-v2 Phase 3a — 1-u32 placeholder for `window_indirection`
-        // (slot 8 of `construction_world_layout`). The W2 WGSL helpers
-        // short-circuit to flat-coord reads when `arrayLength(...) <= 1u`.
-        // Built directly (NOT via `mk_storage`, which enforces a 64-byte
-        // minimum that would make `arrayLength` return 16 and falsely trigger
-        // the streaming branch on these CPU-vs-GPU parity tests).
-        let window_indirection_buf = device.create_buffer(&BufferDescriptor {
-            label: Some("w2_window_indirection_placeholder"),
-            size: 4,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
 
         // params uniform.
         let params = GpuConstructionParams {
@@ -775,8 +763,6 @@ mod tests {
                 hmap_buf.as_entire_buffer_binding(),
                 params_buf.as_entire_buffer_binding(),
                 coeffs_buf.as_entire_buffer_binding(),
-                // streaming-v2 Phase 3a — `window_indirection` placeholder.
-                window_indirection_buf.as_entire_buffer_binding(),
             )),
         );
         let change_bg = device.create_bind_group(

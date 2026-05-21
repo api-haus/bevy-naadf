@@ -228,7 +228,7 @@ pub fn apply_small_edit_repro_edit(
         "e2e_render --small-edit-repro: calling cube_brush pos={:?} radius={} ty={} is_erase={}",
         pos, radius, ty.raw(), is_erase,
     );
-    crate::editor::tools::cube_brush(world_data, pos, radius, ty, is_erase, None);
+    crate::editor::tools::cube_brush(world_data, pos, radius, ty, is_erase, None, None);
 
     // Post-edit verification: each predicted voxel must now be `ty`.
     let mut wrong = 0;

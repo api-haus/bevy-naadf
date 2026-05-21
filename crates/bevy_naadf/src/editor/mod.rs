@@ -238,9 +238,9 @@ pub fn pick_and_dispatch_brush(
     let is_erase = state.is_erase;
 
     match state.tool {
-        EditTool::Paint => tools::paint_brush(world_data, pos, radius, ty, residency),
-        EditTool::Cube => tools::cube_brush(world_data, pos, radius, ty, is_erase, residency),
-        EditTool::Sphere => tools::sphere_brush(world_data, pos, radius, ty, is_erase, residency),
+        EditTool::Paint => tools::paint_brush(world_data, pos, radius, ty, residency, snapshot),
+        EditTool::Cube => tools::cube_brush(world_data, pos, radius, ty, is_erase, residency, snapshot),
+        EditTool::Sphere => tools::sphere_brush(world_data, pos, radius, ty, is_erase, residency, snapshot),
     }
 
     state.stroke_just_started = false;

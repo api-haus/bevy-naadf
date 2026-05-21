@@ -346,7 +346,7 @@ pub fn apply_small_cube_edit(
     let ty = SMALL_EDIT_PAINT_TYPE;
     let is_erase = false;
 
-    crate::editor::tools::cube_brush(world_data, pos, radius, ty, is_erase, None);
+    crate::editor::tools::cube_brush(world_data, pos, radius, ty, is_erase, None, None);
 
     let count_after = count_non_empty_voxels(world_data);
     state.voxel_count_after = Some(count_after);

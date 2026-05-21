@@ -141,10 +141,8 @@ pub fn prepare_world_gpu(
                     world_gpu
                         .entity_instances_history_placeholder
                         .as_entire_buffer_binding(),
-                    // streaming-v2 Phase 3a — `window_indirection` placeholder.
-                    world_gpu
-                        .window_indirection_placeholder
-                        .as_entire_buffer_binding(),
+                    // streaming-v2 Phase 3d (always-streaming reframing,
+                    // 2026-05-21) — slot 8 `window_indirection` gone.
                 )),
             );
             world_gpu.bind_group = new_bind_group;
@@ -492,10 +490,11 @@ pub fn prepare_world_gpu(
     let size_in_voxels = (extracted.bounding_box.max + IVec3::ONE).as_vec3();
     let world_meta_data = GpuWorldMeta {
         size_in_chunks: size,
-        // streaming-v2 Phase 3a: non-streaming preset → 0 (flat-coord reads).
-        // The streaming preset (lands in 3b) flips this to 1 in
-        // `install_procedural_streaming_world` via a separate WorldMeta write.
-        streaming_active: 0,
+        // streaming-v2 Phase 3d (2026-05-21) — always-streaming reframing.
+        // The former `streaming_active` runtime mode-gate is dead code;
+        // this slot is now a plain alignment pad. See `GpuWorldMeta` doc-
+        // block for the reframing rationale.
+        _pad0: 0,
         bounding_box_min: extracted.bounding_box.min.as_vec3() + Vec3::splat(0.1),
         _pad1: 0,
         bounding_box_max: size_in_voxels - Vec3::splat(0.1),
@@ -539,26 +538,14 @@ pub fn prepare_world_gpu(
         usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    // streaming-v2 Phase 3a — 1-u32 placeholder for `window_indirection`
-    // (slot 8 of `world_layout` / `construction_world_layout`). On non-
-    // streaming presets the WGSL helper short-circuits to the flat-coord
-    // read path via the `arrayLength(...) <= 1u` runtime gate, so this
-    // buffer's content is never consulted.
-    let placeholder_window_indirection = render_device.create_buffer(&BufferDescriptor {
-        label: Some("naadf_world_window_indirection_placeholder"),
-        size: 4, // one u32
-        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
 
     // --- @group(0) bind group ----------------------------------------------
     // Phase-C wave-3 — `world_layout` now has 8 bindings; slots 5/6/7 are the
     // W4 entity-track read-only buffers. Bound to placeholders here; the
     // construction-side `prepare_construction` may rebuild this bind group with
     // the real W4 buffers when `ConstructionConfig.entities_enabled = true`.
-    // streaming-v2 Phase 3a: slot 8 is `window_indirection` — bound to a
-    // 1-u32 placeholder here; the streaming preset (3b) rebuilds this bind
-    // group with the residency-owned 512-u32 table when active.
+    // streaming-v2 Phase 3d (always-streaming reframing, 2026-05-21) — the
+    // former `window_indirection` slot (8) is gone.
     let bind_group = render_device.create_bind_group(
         "naadf_world_bind_group",
         &pipeline_cache.get_bind_group_layout(&pipelines.world_layout),
@@ -571,7 +558,6 @@ pub fn prepare_world_gpu(
             placeholder_entity_chunk_instances.as_entire_buffer_binding(),
             placeholder_entity_voxel_data.as_entire_buffer_binding(),
             placeholder_entity_instances_history.as_entire_buffer_binding(),
-            placeholder_window_indirection.as_entire_buffer_binding(),
         )),
     );
 
@@ -586,7 +572,6 @@ pub fn prepare_world_gpu(
         entity_chunk_instances_placeholder: placeholder_entity_chunk_instances,
         entity_voxel_data_placeholder: placeholder_entity_voxel_data,
         entity_instances_history_placeholder: placeholder_entity_instances_history,
-        window_indirection_placeholder: placeholder_window_indirection,
     });
     // Build-once consumed. Drop the staging resource so its ~48 MiB on
     // Oasis is reclaimed and no future code path can accidentally re-read
@@ -632,13 +617,8 @@ pub(crate) fn rebuild_world_bind_group_with_entities(
             entity_chunk_instances.as_entire_buffer_binding(),
             entity_voxel_data.as_entire_buffer_binding(),
             entity_instances_history.as_entire_buffer_binding(),
-            // streaming-v2 Phase 3a — keep the streaming binding well-formed
-            // by re-using the WorldGpu-owned placeholder. Entities + streaming
-            // are orthogonal; nothing in the entity rebuild touches the
-            // streaming binding.
-            world_gpu
-                .window_indirection_placeholder
-                .as_entire_buffer_binding(),
+            // streaming-v2 Phase 3d (always-streaming reframing,
+            // 2026-05-21) — slot 8 `window_indirection` gone.
         )),
     )
 }

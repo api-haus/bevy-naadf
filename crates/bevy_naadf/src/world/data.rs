@@ -744,7 +744,11 @@ impl WorldData {
     /// recompute + synthetic chunk uploads — the pre-`02c` behaviour), see
     /// [`Self::set_voxels_batch_oracle`]. The `--edit-mode` e2e gate continues
     /// to call [`Self::set_voxel`] which preserves the oracle semantics.
-    pub fn set_voxels_batch(&mut self, edits: &[VoxelEdit]) {
+    pub fn set_voxels_batch(
+        &mut self,
+        edits: &[VoxelEdit],
+        snapshot: Option<&crate::streaming::WorldDataSnapshot>,
+    ) {
         if edits.is_empty() {
             return;
         }
@@ -754,6 +758,23 @@ impl WorldData {
         let sz_v = self.size_in_chunks.z * chunk_size_voxels;
         if sx_v == 0 || sy_v == 0 || sz_v == 0 {
             return;
+        }
+
+        // streaming-v2 Phase 3d (always-streaming WRITE-path, Option B per
+        // `03-write-path-design.md` § 4) — under always-streaming the
+        // `chunks_cpu` mirror is empty at install. Lazy-grow it to the
+        // full chunk extent when an edit lands so Stage C's
+        // `chunks_cpu[chunk_idx] = new_state` write succeeds + the
+        // `if chunk_idx >= self.chunks_cpu.len()` gate below doesn't drop
+        // every edit. Non-streaming presets pre-allocate at install
+        // (`voxel/grid.rs::install_*`) so this is a no-op there.
+        if snapshot.is_some() {
+            let total_chunks = (self.size_in_chunks.x
+                * self.size_in_chunks.y
+                * self.size_in_chunks.z) as usize;
+            if self.chunks_cpu.len() < total_chunks {
+                self.chunks_cpu.resize(total_chunks, 0);
+            }
         }
 
         // Group by chunk_pos. Practical brush radii (≤16) touch ~125 chunks; a
@@ -796,11 +817,14 @@ impl WorldData {
         let mut edit_data: Vec<u32> = vec![0; chunk_count * 2048];
         let mut edited_chunks: Vec<([u32; 3], u32)> = Vec::with_capacity(chunk_count);
         // Snapshot (chunk_idx, old_state) for the AddChangedChunk gate
-        // (`WorldData.cs:392-393`).
+        // (`WorldData.cs:392-393`). Under streaming `old_state` is read from
+        // the `WorldDataSnapshot` (the source of truth for the GPU-resident
+        // terrain content); otherwise from `chunks_cpu`.
         let mut old_states: Vec<(usize, u32)> = Vec::with_capacity(chunk_count);
 
         struct ChunkTask {
             chunk_idx: usize,
+            chunk_idx_spatial: u32,
             edit_offset: u32,
             per_chunk_edits: Vec<([u32; 3], u16)>,
         }
@@ -813,10 +837,24 @@ impl WorldData {
             if chunk_idx >= self.chunks_cpu.len() {
                 continue;
             }
+            let chunk_idx_spatial = chunk_idx as u32;
             let edit_offset = (i * 2048) as u32;
             edited_chunks.push((chunk_pos, edit_offset));
-            old_states.push((chunk_idx, self.chunks_cpu[chunk_idx]));
-            tasks.push(ChunkTask { chunk_idx, edit_offset, per_chunk_edits });
+            // Under streaming pull old_state from the snapshot; otherwise
+            // from the CPU mirror. `None` (= unpopulated snapshot slot) →
+            // treat as Empty (= 0), matching the all-zero pre-edit window
+            // `build_chunk_edit_window_from_world` returns for that slot.
+            let old_state = match snapshot {
+                Some(snap) => snap.chunk_at_spatial(chunk_idx_spatial).unwrap_or(0),
+                None => self.chunks_cpu[chunk_idx],
+            };
+            old_states.push((chunk_idx, old_state));
+            tasks.push(ChunkTask {
+                chunk_idx,
+                chunk_idx_spatial,
+                edit_offset,
+                per_chunk_edits,
+            });
         }
 
         if edited_chunks.is_empty() {
@@ -833,6 +871,7 @@ impl WorldData {
         let chunks_cpu_ro: &[u32] = &self.chunks_cpu;
         let blocks_cpu_ro: &[u32] = &self.blocks_cpu;
         let voxels_cpu_ro: &[u32] = &self.voxels_cpu;
+        let snapshot_ref = snapshot;
         let results: Vec<(u32, Vec<u32>)> = if tasks.len() >= PARALLEL_THRESHOLD
             && bevy::tasks::ComputeTaskPool::try_get().is_some()
         {
@@ -845,7 +884,9 @@ impl WorldData {
                                 chunks_cpu_ro,
                                 blocks_cpu_ro,
                                 voxels_cpu_ro,
+                                snapshot_ref,
                                 t.chunk_idx,
+                                t.chunk_idx_spatial,
                             );
                         for (voxel_in_chunk, ty) in &t.per_chunk_edits {
                             crate::aadf::edit::set_voxel_in_window(
@@ -867,7 +908,9 @@ impl WorldData {
                             chunks_cpu_ro,
                             blocks_cpu_ro,
                             voxels_cpu_ro,
+                            snapshot_ref,
                             t.chunk_idx,
+                            t.chunk_idx_spatial,
                         );
                     for (voxel_in_chunk, ty) in &t.per_chunk_edits {
                         crate::aadf::edit::set_voxel_in_window(
@@ -901,7 +944,7 @@ impl WorldData {
         // touched), Stage A bumps its `use_count` and Stage B decrements
         // it — net zero, no spurious free.
         let mut batch = crate::aadf::edit::EditBatch::default();
-        for &(chunk_pos, edit_offset) in &edited_chunks {
+        for (idx, &(chunk_pos, edit_offset)) in edited_chunks.iter().enumerate() {
             let cx = chunk_pos[0];
             let cy = chunk_pos[1];
             let cz = chunk_pos[2];
@@ -910,9 +953,18 @@ impl WorldData {
                 + cz * self.size_in_chunks.x * self.size_in_chunks.y)
                 as usize;
             let edit_base = edit_offset as usize;
-            let old_chunk_state = self.chunks_cpu[chunk_idx];
+            // streaming-v2 Phase 3d — `old_states[idx].1` was captured under
+            // snapshot-awareness above (snapshot under streaming, chunks_cpu
+            // otherwise). Stage B's "free OLD voxel slots" needs the old
+            // block_ptr, but under streaming the pointer references the
+            // GPU's allocations in `blocks` — not a valid `blocks_cpu`
+            // offset — so we suppress Stage B (= no CPU-side freelist
+            // bookkeeping) when the snapshot path is active. The leaked
+            // GPU-side slots are the same simplified-port behaviour
+            // (`02c` Divergence #4 / Risk #6) accepted for non-streaming.
+            let old_chunk_state = old_states[idx].1;
             let old_chunk_was_mixed = (old_chunk_state >> 30) == 2;
-            let old_block_ptr = if old_chunk_was_mixed {
+            let old_block_ptr = if old_chunk_was_mixed && snapshot.is_none() {
                 Some((old_chunk_state & 0x3FFF_FFFF) as usize)
             } else {
                 None
@@ -1125,6 +1177,7 @@ impl WorldData {
     pub fn set_chunks_uniform_batch(
         &mut self,
         chunks: &[ChunkUniformEdit],
+        snapshot: Option<&crate::streaming::WorldDataSnapshot>,
     ) {
         if chunks.is_empty() {
             return;
@@ -1134,6 +1187,16 @@ impl WorldData {
         let sz = self.size_in_chunks.z;
         if sx == 0 || sy == 0 || sz == 0 {
             return;
+        }
+        // streaming-v2 Phase 3d (always-streaming WRITE-path) — lazy-grow
+        // `chunks_cpu` to full extent so this uniform-fill path can write
+        // `chunks_cpu[ci] = new_state` without the `ci >= chunks_cpu.len()`
+        // gate dropping the edit. Same pattern as `set_voxels_batch` above.
+        if snapshot.is_some() {
+            let total_chunks = (sx * sy * sz) as usize;
+            if self.chunks_cpu.len() < total_chunks {
+                self.chunks_cpu.resize(total_chunks, 0);
+            }
         }
         let mut batch = crate::aadf::edit::EditBatch::default();
         for &ChunkUniformEdit { pos: chunk_pos, ty: ty_opt } in chunks {
@@ -1156,7 +1219,15 @@ impl WorldData {
                 }
                 _ => 0u32, // Empty with AADF=0
             };
-            let old_state = self.chunks_cpu[ci];
+            // streaming-v2 Phase 3d — under streaming the "OLD chunk
+            // state" lives on the GPU's `chunks_buffer` (= mirrored in the
+            // snapshot's `chunks_shadow`), NOT in the empty `chunks_cpu`.
+            // Read from the snapshot when wired; fall back to the CPU
+            // mirror otherwise.
+            let old_state = match snapshot {
+                Some(snap) => snap.chunk_at_spatial(ci as u32).unwrap_or(0),
+                None => self.chunks_cpu[ci],
+            };
             if old_state == new_state {
                 continue; // No-op write.
             }
@@ -1325,7 +1396,7 @@ mod tests {
         }
         // Batched run.
         let mut wd_b = make_empty_world(UVec3::new(2, 2, 2));
-        wd_b.set_voxels_batch(&edits);
+        wd_b.set_voxels_batch(&edits, None);
 
         // Per-voxel effective-state equivalence — the invariant callers care
         // about (the raw byte buffers diverge because `set_voxel` appends
@@ -1368,7 +1439,7 @@ mod tests {
         let blocks_before = wd.blocks_cpu.clone();
         let voxels_before = wd.voxels_cpu.clone();
         let pending_before = wd.pending_edits.batches.len();
-        wd.set_voxels_batch(&[]);
+        wd.set_voxels_batch(&[], None);
         assert_eq!(wd.chunks_cpu, chunks_before);
         assert_eq!(wd.blocks_cpu, blocks_before);
         assert_eq!(wd.voxels_cpu, voxels_before);
@@ -1466,7 +1537,7 @@ mod tests {
         wd.set_voxels_batch(&[
             VoxelEdit { pos: IVec3::new(0, 0, 0), ty: VoxelTypeId(1) },
             VoxelEdit { pos: IVec3::new(2, 0, 0), ty: VoxelTypeId(1) },
-        ]);
+        ], None);
         // Click on (1, 0, 0) — high half of u32 pair (0, 0, 0).
         let mut around: Vec<(IVec3, Option<VoxelTypeId>)> = Vec::new();
         for x in 0..=3 {
@@ -1477,7 +1548,7 @@ mod tests {
                 }
             }
         }
-        wd.set_voxels_batch(&[VoxelEdit { pos: IVec3::new(1, 0, 0), ty: VoxelTypeId(2) }]);
+        wd.set_voxels_batch(&[VoxelEdit { pos: IVec3::new(1, 0, 0), ty: VoxelTypeId(2) }], None);
         assert_eq!(
             wd.get_voxel_type(IVec3::new(1, 0, 0), None, None),
             Some(VoxelTypeId(2)),
@@ -1506,7 +1577,7 @@ mod tests {
         wd.set_chunks_uniform_batch(&[ChunkUniformEdit {
             pos: UVec3::new(0, 0, 0),
             ty: Some(VoxelTypeId(1)),
-        }]);
+        }], None);
         // Now click voxel (5, 5, 5) to type 2.
         let mut around: Vec<(IVec3, Option<VoxelTypeId>)> = Vec::new();
         for x in 3..=7 {
@@ -1517,7 +1588,7 @@ mod tests {
                 }
             }
         }
-        wd.set_voxels_batch(&[VoxelEdit { pos: IVec3::new(5, 5, 5), ty: VoxelTypeId(2) }]);
+        wd.set_voxels_batch(&[VoxelEdit { pos: IVec3::new(5, 5, 5), ty: VoxelTypeId(2) }], None);
         assert_eq!(
             wd.get_voxel_type(IVec3::new(5, 5, 5), None, None),
             Some(VoxelTypeId(2)),
@@ -1558,7 +1629,7 @@ mod tests {
         wd.set_voxels_batch(&[
             VoxelEdit { pos: IVec3::new(4, 5, 5), ty: VoxelTypeId(1) },
             VoxelEdit { pos: IVec3::new(6, 5, 5), ty: VoxelTypeId(1) },
-        ]);
+        ], None);
         // Sanity — middle is empty before the edit.
         assert_eq!(
             wd.get_voxel_type(IVec3::new(5, 5, 5), None, None),
@@ -1578,7 +1649,7 @@ mod tests {
         }
         // Click in the middle — single voxel set, simulating cube_brush
         // radius=1 with one emitted edit.
-        wd.set_voxels_batch(&[VoxelEdit { pos: IVec3::new(5, 5, 5), ty: VoxelTypeId(2) }]);
+        wd.set_voxels_batch(&[VoxelEdit { pos: IVec3::new(5, 5, 5), ty: VoxelTypeId(2) }], None);
         // The clicked voxel is the target type.
         assert_eq!(
             wd.get_voxel_type(IVec3::new(5, 5, 5), None, None),

@@ -239,10 +239,6 @@ pub fn validate_gpu_construction() -> Result<usize, String> {
     let gpu_segment = mk_storage("validate_segment", &segment_voxels);
     let gpu_hash_map = mk_storage("validate_hashmap", &hash_map_init);
     let gpu_coeffs = mk_storage("validate_coeffs", &coeffs);
-    // streaming-v2 Phase 3a — 1-u32 placeholder for `window_indirection`
-    // (slot 8 of `construction_world_layout`). WGSL short-circuits the
-    // streaming branch when `arrayLength(...) <= 1u`, so content is unread.
-    let gpu_window_indirection = mk_storage("validate_window_indirection", &[0u32; 1]);
 
     let params = GpuConstructionParams {
         size_in_chunks,
@@ -338,7 +334,6 @@ pub fn validate_gpu_construction() -> Result<usize, String> {
             gpu_hash_map.as_entire_buffer_binding(),
             params_buffer.as_entire_buffer_binding(),
             gpu_coeffs.as_entire_buffer_binding(),
-            gpu_window_indirection.as_entire_buffer_binding(),
         )),
     );
 
@@ -1164,9 +1159,6 @@ pub fn validate_gpu_construction_production_scale() -> Result<String, String> {
     let _ = hash_map_init;
 
     let gpu_coeffs = create_storage_buffer_u32(&device, &queue, "prod_coeffs", &coeffs);
-    // streaming-v2 Phase 3a — `window_indirection` placeholder (1 u32).
-    let gpu_window_indirection =
-        create_storage_buffer_u32(&device, &queue, "prod_window_indirection", &[0u32; 1]);
 
     // Segment buffer — one segment's worth, 16³ chunks × 2048 u32s ≈ 32 MiB.
     let seg = segment_chunks as usize;
@@ -1305,7 +1297,6 @@ pub fn validate_gpu_construction_production_scale() -> Result<String, String> {
             gpu_hash_map.as_entire_buffer_binding(),
             calc_params_buf.as_entire_buffer_binding(),
             gpu_coeffs.as_entire_buffer_binding(),
-            gpu_window_indirection.as_entire_buffer_binding(),
         )),
     );
 
@@ -1988,8 +1979,6 @@ fn run_one_fixture_byte_diff(
     let gpu_segment = mk_storage("scaled_segment", &segment_voxels);
     let gpu_hash_map = mk_storage("scaled_hashmap", &hash_map_init);
     let gpu_coeffs = mk_storage("scaled_coeffs", &coeffs);
-    // streaming-v2 Phase 3a — `window_indirection` placeholder (1 u32).
-    let gpu_window_indirection = mk_storage("scaled_window_indirection", &[0u32; 1]);
 
     let params = GpuConstructionParams {
         size_in_chunks,
@@ -2068,7 +2057,6 @@ fn run_one_fixture_byte_diff(
             gpu_hash_map.as_entire_buffer_binding(),
             params_buffer.as_entire_buffer_binding(),
             gpu_coeffs.as_entire_buffer_binding(),
-            gpu_window_indirection.as_entire_buffer_binding(),
         )),
     );
 
@@ -2506,8 +2494,6 @@ fn run_one_fixture_multiseg_byte_diff(
     let gpu_segment = mk_storage("ms_segment", &vec![0u32; segment_buf_u32s]);
     let gpu_hash_map = mk_storage("ms_hashmap", &hash_map_init);
     let gpu_coeffs = mk_storage("ms_coeffs", &coeffs);
-    // streaming-v2 Phase 3a — `window_indirection` placeholder (1 u32).
-    let gpu_window_indirection = mk_storage("ms_window_indirection", &[0u32; 1]);
 
     let params_buffer = device.create_buffer(&BufferDescriptor {
         label: Some("ms_params"),
@@ -2568,7 +2554,6 @@ fn run_one_fixture_multiseg_byte_diff(
             gpu_hash_map.as_entire_buffer_binding(),
             params_buffer.as_entire_buffer_binding(),
             gpu_coeffs.as_entire_buffer_binding(),
-            gpu_window_indirection.as_entire_buffer_binding(),
         )),
     );
 
@@ -3237,8 +3222,6 @@ fn run_one_tiled_byte_diff(
     let gpu_block_voxel_count = mk_storage("tile_bvc", &block_voxel_count_init);
     let gpu_hash_map = mk_storage("tile_hashmap", &hash_map_init);
     let gpu_coeffs = mk_storage("tile_coeffs", &coeffs);
-    // streaming-v2 Phase 3a — `window_indirection` placeholder (1 u32).
-    let gpu_window_indirection = mk_storage("tile_window_indirection", &[0u32; 1]);
 
     let calc_params_buf = device.create_buffer(&BufferDescriptor {
         label: Some("tile_calc_params"),
@@ -3314,7 +3297,6 @@ fn run_one_tiled_byte_diff(
             gpu_hash_map.as_entire_buffer_binding(),
             calc_params_buf.as_entire_buffer_binding(),
             gpu_coeffs.as_entire_buffer_binding(),
-            gpu_window_indirection.as_entire_buffer_binding(),
         )),
     );
 
@@ -3800,8 +3782,6 @@ fn run_oasis_segment_byte_diff(
     let gpu_block_voxel_count = mk_storage("oasis_bvc", &block_voxel_count_init);
     let gpu_hash_map = mk_storage("oasis_hashmap", &hash_map_init);
     let gpu_coeffs = mk_storage("oasis_coeffs", &coeffs);
-    // streaming-v2 Phase 3a — `window_indirection` placeholder (1 u32).
-    let gpu_window_indirection = mk_storage("oasis_window_indirection", &[0u32; 1]);
 
     let calc_params = GpuConstructionParams {
         size_in_chunks: group_size_in_chunks,
@@ -3903,7 +3883,6 @@ fn run_oasis_segment_byte_diff(
             gpu_hash_map.as_entire_buffer_binding(),
             calc_params_buf.as_entire_buffer_binding(),
             gpu_coeffs.as_entire_buffer_binding(),
-            gpu_window_indirection.as_entire_buffer_binding(),
         )),
     );
 
@@ -4581,7 +4560,7 @@ pub fn validate_runtime_edit_mode() -> Result<String, String> {
         crate::world::data::VoxelEdit { pos: bevy::prelude::IVec3::new(21, 12, 20), ty: new_type },
         crate::world::data::VoxelEdit { pos: bevy::prelude::IVec3::new(36, 12, 36), ty: new_type },
     ];
-    world_data.set_voxels_batch(&edits);
+    world_data.set_voxels_batch(&edits, None);
 
     // Gate 1 — the runtime path produced a non-empty edit batch.
     if world_data.pending_edits.batches.is_empty() {
@@ -5370,13 +5349,6 @@ mod tests_w1 {
             "w1_hash_coefficients",
             &coeffs,
         );
-        // streaming-v2 Phase 3a — `window_indirection` placeholder (1 u32).
-        let gpu_window_indirection = create_storage_u32(
-            &device,
-            &queue,
-            "w1_window_indirection",
-            &[0u32; 1],
-        );
         let params = GpuConstructionParams {
             size_in_chunks,
             _pad0: 0,
@@ -5457,8 +5429,6 @@ mod tests_w1 {
                 gpu_hash_map.as_entire_buffer_binding(),
                 gpu_params.as_entire_buffer_binding(),
                 gpu_hash_coefficients.as_entire_buffer_binding(),
-                // streaming-v2 Phase 3a — `window_indirection` placeholder.
-                gpu_window_indirection.as_entire_buffer_binding(),
             )),
         );
 
