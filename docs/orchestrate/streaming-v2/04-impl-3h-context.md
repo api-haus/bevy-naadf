@@ -233,3 +233,40 @@ branch. Its conclusions:
   FULL PASS ×3 deterministic.
 - **User live-visual gate**: streaming preset walkback + edit — confirms
   symptom 1 (cube renders) and symptom 2 (world stays fixed on reposition).
+
+---
+
+## Phase 3h scope decision (user, 2026-05-21) — BINDING
+
+The architect's `04-impl-3h-design.md` § 7.2 + Side note A established that
+NEW's GPU producer/renderer block/voxel layer (an append-cursor + hash-map
+allocator, with the block pointer baked into the chunk word and the renderer
+pointer-following) is **genuinely different** from OLD's pure-spatial R26 — so
+"port-as-is the full OLD slot-major scheme end-to-end" ports cleanly for the
+`chunks` layer but collides at the block/voxel layer.
+
+The orchestrator asked the user how to scope Phase 3h's block/voxel layer.
+**User picked "Chunk layer only"** (the architect's recommended option 3). This
+is a **user-authorized divergence** from the project `CLAUDE.md` "Port-as-is
+discipline" full-port default, made with eyes open. Binding for every
+downstream Phase 3h dispatch:
+
+- **IN SCOPE** — restore slot-major addressing + the `window_indirection` GPU
+  binding/upload for the **`chunks` buffer only**: the chunk-layer sites of the
+  design's § 2–§ 6 — CPU WRITE doc/test (§ 3), GPU PRODUCER `chunk_calc.wgsl`
+  (§ 4.1), GPU APPLY `world_change.wgsl` (§ 4.2), GPU RENDER `world_data.wgsl` +
+  `ray_tracing.wgsl` (§ 5.1), the `window_indirection` GPU buffer + per-frame
+  upload + the 5 Rust bind-descriptor sites (§ 5.2–§ 5.3), the
+  `cpu_and_wgsl_chunk_index_agree` test rewrite (§ 6.1), the `lib.rs` SSoT
+  comment (§ 6.2). This fixes **both** observed symptoms — both are chunk-layer
+  addressing bugs.
+- **EXPLICITLY OUT OF SCOPE — separate follow-up phase, do NOT touch:** the
+  block/voxel allocator consolidation (design § 7.2 / Side note A) and the
+  ~1 GB total-VRAM budget violation (design § 7 — slot-major does not change
+  buffer sizes because the streaming window equals the whole world). NEW's
+  existing append-cursor block/voxel allocator + pointer-following renderer
+  block/voxel descent are **KEPT as-is**.
+- The design's `apply_block_change` / `apply_voxel_change` "no formula change"
+  call (§ 4.2) holds under this scope: the edit path bakes a slot-major-derived
+  block pointer into the new chunk word and the renderer follows it —
+  self-consistent for edits.
