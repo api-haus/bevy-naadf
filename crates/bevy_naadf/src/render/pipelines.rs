@@ -438,11 +438,11 @@ impl FromWorld for NaadfPipelines {
                     storage_buffer_read_only_sized(false, None), // entity_chunk_instances: array<EntityChunkInstance>
                     storage_buffer_read_only_sized(false, None), // entity_voxel_data: array<u32>
                     storage_buffer_read_only_sized(false, None), // entity_instances_history: array<vec4<u32>>
-                    // streaming-v2 Phase 3d (always-streaming reframing,
-                    // 2026-05-21) — `window_indirection` (slot 8) is gone;
-                    // the dual-mode mode-gate it served is dead code and
-                    // the renderer reads `chunks` at flat-spatial positions
-                    // unconditionally.
+                    // streaming-v2 Phase 3h — `window_indirection` (slot 8):
+                    // the slot-major page table the renderer's
+                    // `streaming_chunk_index` / `streaming_chunk_load`
+                    // consume to resolve `chunks` reads to the resident slot.
+                    storage_buffer_read_only_sized(false, None), // window_indirection: array<u32>
                 ),
             ),
         );

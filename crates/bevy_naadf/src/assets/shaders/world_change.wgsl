@@ -128,30 +128,60 @@ var<uniform> params: ConstructionParams;
 @group(0) @binding(7)
 var<storage, read> hash_coefficients: array<u32>;
 
-// streaming-v2 Phase 3d (always-streaming reframing, 2026-05-21) — the
-// former `window_indirection` binding + the dual-mode `streaming_chunk_index_wc`
-// branch (placeholder-length gate → flat-coord fallback) are dropped. Under
-// the new baseline the producer writes `chunks` at flat-spatial positions
-// and every W2 entry point here consults the same flat-spatial layout. The
-// `streaming_chunk_index_wc` / `streaming_chunk_load_wc` helpers below are
-// thin SSoT shims for the flat-coord math; existing call sites keep their
-// shape (no inlining at call sites).
+// streaming-v2 Phase 3h — window indirection table restored (chunk-layer
+// reunification). `@group(0)` is shared with `chunk_calc.wgsl` via
+// `chunk_calc::construction_world_layout_descriptor()`; binding 8 is the
+// `window_indirection` slot-major page table. Ported as-is from OLD
+// `feat/streaming-world` — the `arrayLength(&window_indirection) <= 1u`
+// flat-fallback branch is KEPT verbatim (dead at runtime, load-bearing for
+// the W1/W2 headless GPU-oracle unit tests' 1-u32 placeholder fixture).
+@group(0) @binding(8)
+var<storage, read> window_indirection: array<u32>;
 
-// streaming-v2 Phase 3d — flat-spatial chunk index. Always returns a real
-// (non-sentinel) chunk index; callers no longer need an EMPTY_SLOT
-// short-circuit. The function is kept as a single named entry point so all
-// W2 entries route through the same SSoT.
+// streaming-v2 Phase 3h — translate a chunk-coord through the indirection
+// table to its slot-indexed position in `chunks`. Ported as-is from OLD
+// `world_change.wgsl:143-168`. Returns `0xFFFFFFFFu` (EMPTY_SLOT) on a
+// page-fault. The CPU mirror is
+// `streaming::chunk_index::streaming_chunk_index` — the
+// `cpu_and_wgsl_chunk_index_agree` test pins this formula against the real
+// shader text below.
 fn streaming_chunk_index_wc(chunk_pos: vec3<u32>) -> u32 {
-    return chunk_pos.x
-         + chunk_pos.y * params.size_in_chunks.x
-         + chunk_pos.z * params.size_in_chunks.x * params.size_in_chunks.y;
+    if (arrayLength(&window_indirection) <= 1u) {
+        return chunk_pos.x
+             + chunk_pos.y * params.size_in_chunks.x
+             + chunk_pos.z * params.size_in_chunks.x * params.size_in_chunks.y;
+    }
+    let chunks_per_seg: u32 = 16u;
+    let seg_local = vec3<u32>(
+        chunk_pos.x / chunks_per_seg,
+        chunk_pos.y / chunks_per_seg,
+        chunk_pos.z / chunks_per_seg,
+    );
+    let chunk_in_seg = vec3<u32>(
+        chunk_pos.x % chunks_per_seg,
+        chunk_pos.y % chunks_per_seg,
+        chunk_pos.z % chunks_per_seg,
+    );
+    let local_pack = seg_local.x + seg_local.y * 16u + seg_local.z * (16u * 2u);
+    let slot = window_indirection[local_pack];
+    if (slot == 0xFFFFFFFFu) {
+        return 0xFFFFFFFFu;
+    }
+    let chunk_in_seg_idx = chunk_in_seg.x
+        + chunk_in_seg.y * chunks_per_seg
+        + chunk_in_seg.z * chunks_per_seg * chunks_per_seg;
+    return slot * 4096u + chunk_in_seg_idx;
 }
 
-// streaming-v2 Phase 3d — load the `chunks` pair at the flat-spatial
-// position. Kept as a wrapper so the W2 entry points retain their existing
-// shape without churn at the call sites.
+// streaming-v2 Phase 3h — load the `chunks` pair at the slot-indexed
+// position, returning `vec2(0u, 0u)` (uniform-empty chunk state) on an
+// EMPTY_SLOT page-fault. Ported from OLD `world_change.wgsl:171-177`.
 fn streaming_chunk_load_wc(chunk_pos: vec3<u32>) -> vec2<u32> {
-    return chunks[streaming_chunk_index_wc(chunk_pos)];
+    let idx = streaming_chunk_index_wc(chunk_pos);
+    if (idx == 0xFFFFFFFFu) {
+        return vec2<u32>(0u, 0u);
+    }
+    return chunks[idx];
 }
 
 // `@group(1)` = `construction_change_layout` (W2-owned, 4 bindings) — the 4
@@ -419,10 +449,12 @@ fn apply_group_change(
         lowest_z = min(lowest_z, min(new_bound_zm, new_bound_zp));
 
         // **Preserve the `.y` entity-pointer channel** — W2 contract.
-        // streaming-v2 Phase 3d (always-streaming reframing) — no
-        // EMPTY_SLOT short-circuit; `streaming_chunk_index_wc` always
-        // returns a real flat-spatial index.
-        chunks[chunk_idx] = vec2<u32>(new_chunk_x, cur_chunk_y);
+        // streaming-v2 Phase 3h — `streaming_chunk_index_wc` is slot-major
+        // again; guard the EMPTY_SLOT page-fault sentinel so a write to an
+        // unbound window slot is dropped rather than scribbling slot 0.
+        if (chunk_idx != 0xFFFFFFFFu) {
+            chunks[chunk_idx] = vec2<u32>(new_chunk_x, cur_chunk_y);
+        }
     }
 
     workgroupBarrier();
@@ -490,12 +522,13 @@ fn apply_chunk_change(
     );
     // Web-WebGPU migration: chunks is `array<vec2<u32>>`. Load to preserve
     // `.y` (entity pointer channel) — W2 contract — then write the pair.
-    // streaming-v2 Phase 3d (always-streaming reframing) — no EMPTY_SLOT
-    // short-circuit; `streaming_chunk_index_wc` always returns a real
-    // flat-spatial index.
+    // streaming-v2 Phase 3h — `streaming_chunk_index_wc` is slot-major
+    // again; guard the EMPTY_SLOT page-fault sentinel.
     let chunk_idx = streaming_chunk_index_wc(chunk_pos);
-    let cur = chunks[chunk_idx];
-    chunks[chunk_idx] = vec2<u32>(change.y, cur.y);
+    if (chunk_idx != 0xFFFFFFFFu) {
+        let cur = chunks[chunk_idx];
+        chunks[chunk_idx] = vec2<u32>(change.y, cur.y);
+    }
 }
 
 // ─── Entry point 3: apply_block_change — fx:130-147 ───────────────────────────

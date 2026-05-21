@@ -988,7 +988,26 @@ pub fn e2e_driver(
             // override).
             let _ = &mut camera;
             state.phase_ticks += 1;
-            if state.phase_ticks >= super::oasis_edit_visual::OASIS_WARMUP_FRAMES {
+            // streaming-v2 Phase 3h-impl (design § 6.3 gate-timing
+            // correction) — the streaming-mouse-pick gate shares the Oasis
+            // phases but runs on the `ProceduralStreaming` preset, whose
+            // GPU-producer cold-start finishes at f≈132 (512 slots / 4 per
+            // frame). The default 120-frame warmup fires the synthetic pick
+            // *mid-cold-start*, so the before/after captures straddle
+            // terrain convergence and the rect-Δ is bimodal (hit-or-miss).
+            // Use a longer warmup for the streaming gate so the pick fires
+            // well post-cold-start with GI/TAA-convergence margin. This is
+            // the design-§6.3 measurement-window correction — it does NOT
+            // lower the 8.00 rect-Δ floor.
+            let streaming_mouse_pick_mode = app_args
+                .as_deref()
+                .is_some_and(|a| a.streaming_mouse_pick_mode);
+            let warmup_frames = if streaming_mouse_pick_mode {
+                super::streaming_mouse_pick::STREAMING_MOUSE_PICK_WARMUP_FRAMES
+            } else {
+                super::oasis_edit_visual::OASIS_WARMUP_FRAMES
+            };
+            if state.phase_ticks >= warmup_frames {
                 screenshot.0 = None;
                 state.phase = E2ePhase::OasisShootBefore;
                 state.phase_ticks = 0;
@@ -1941,13 +1960,12 @@ pub fn e2e_driver(
             match &result {
                 Ok(()) => {
                     println!(
-                        "e2e_render: streaming-window-shift gate — pre-fix \
-                         capture run complete. This gate is a capture harness \
-                         for symptom 2 (\"every reposition the world moves \
-                         forward\"); it reports the raw analytical metric and \
-                         exits 0. The threshold is a PROVISIONAL uncalibrated \
-                         placeholder and is calibrated downstream against the \
-                         user-confirmed captures."
+                        "e2e_render: streaming-window-shift gate PASS — \
+                         symptom 2 resolved. The streamed world stayed fixed \
+                         in world space across a forced window-origin shift \
+                         (captures A and B taken at the identical absolute \
+                         camera pose; central-rect Δ below the calibrated \
+                         threshold)."
                     );
                     exit.write(AppExit::Success);
                 }

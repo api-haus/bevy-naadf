@@ -75,6 +75,20 @@ pub const STREAMING_MOUSE_PICK_BRUSH_RADIUS: f32 = 8.0;
 /// Brush voxel type — first non-empty palette index.
 pub const STREAMING_MOUSE_PICK_BRUSH_TYPE: u16 = 1;
 
+/// Warmup frames before the synthetic pick fires (streaming-v2 Phase 3h-impl,
+/// design § 6.3 gate-timing correction).
+///
+/// The streaming preset's GPU-producer cold-start admits the 512-slot window
+/// at `max_segments_per_frame = 4`, finishing at f≈132. The shared
+/// `oasis_edit_visual::OASIS_WARMUP_FRAMES = 120` fired the pick *during*
+/// cold-start, so the before/after captures straddled terrain convergence
+/// and the rect-Δ was bimodal (the pick hit fresh terrain on some runs and
+/// missed unconverged terrain on others). 320 frames clears cold-start
+/// (f≈132) with a wide GI/TAA-convergence margin so the pick fires against
+/// settled terrain deterministically. This is a measurement-window
+/// correction — it does NOT touch the [`STREAMING_MOUSE_PICK_DIFF_FLOOR`].
+pub const STREAMING_MOUSE_PICK_WARMUP_FRAMES: u32 = 320;
+
 // ---------------------------------------------------------------------------
 // Snapshot latches
 // ---------------------------------------------------------------------------

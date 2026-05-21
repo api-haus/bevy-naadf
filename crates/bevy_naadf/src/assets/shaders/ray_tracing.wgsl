@@ -31,6 +31,7 @@
 #import "shaders/world_data.wgsl"::{
     chunks, blocks, voxels, world_meta,
     entity_chunk_instances, entity_voxel_data,
+    window_indirection, streaming_chunk_index, streaming_chunk_load,
 };
 #import "shaders/common.wgsl"::flatten_index
 
@@ -273,16 +274,19 @@ fn shoot_ray(
         // --- chunk lookup ---------------------------------------------------
         let chunk_pos = vec3<u32>(cur_cell) / 16u;
         let voxel_pos_in_chunk = vec3<u32>(cur_cell) % 16u;
-        // Web-WebGPU migration: chunks is now `array<vec2<u32>>` indexed by
-        // `flatten_index(chunk_pos, sx, sx*sy)` (x-fastest). Field selectors
-        // (`.x` / `.y`) carry forward byte-for-byte; no longer a `vec4<u32>`
-        // from `textureLoad`.
-        let chunk_idx = flatten_index(
-            chunk_pos,
-            world_meta.size_in_chunks.x,
-            world_meta.size_in_chunks.x * world_meta.size_in_chunks.y,
-        );
-        let chunk_texel = chunks[chunk_idx];
+        // Web-WebGPU migration: chunks is now `array<vec2<u32>>`. Field
+        // selectors (`.x` / `.y`) carry forward byte-for-byte; no longer a
+        // `vec4<u32>` from `textureLoad`.
+        // streaming-v2 Phase 3h — route the chunk read through
+        // `streaming_chunk_load` (slot-major indirection). `chunk_pos` is
+        // window-local (the renderer camera is pre-translated to
+        // window-local frame by `track_and_pin_camera`), so the indirection
+        // lookup resolves the resident slot — stable across origin shifts.
+        // `streaming_chunk_load` returns `(0, 0)` (uniform-empty) on a
+        // page-fault; the block/voxel descent below pointer-follows the
+        // chunk word, so a `(0, 0)` chunk has `cur_node >> 31 == 0` and
+        // skips the CHILD branch — no out-of-range read.
+        let chunk_texel = streaming_chunk_load(chunk_pos);
         var cur_node: u32 = chunk_texel.x;
 
         // W4 entity-track — collect this chunk's entity-pointer (`.y`) if

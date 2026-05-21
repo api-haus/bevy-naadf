@@ -913,15 +913,70 @@ pub fn extract_streaming_state(
 
 
 // -----------------------------------------------------------------------------
-// streaming-v2 Phase 3d (always-streaming reframing, 2026-05-21) — the
-// former Phase 2.6 `upload_window_indirection` system is dropped. The
-// indirection-table GPU buffer was never actually consulted by any shader
-// at runtime, so the per-frame `write_buffer` was dead work. The CPU-side
-// `StreamingExtractRender::window_indirection` mirror is retained because
-// the producer's `pop_admissions_batch_generation_validated` still uses it
-// for admission validation (Layer 2 of the three-layer pop validation
-// chain).
+// streaming-v2 Phase 3h — per-frame window-indirection GPU upload
+// (chunk-layer reunification). The Phase 2.6 `upload_window_indirection`
+// system, dropped by Phase 3d, is restored: Phase 3h re-introduces the
+// slot-major `streaming_chunk_index*` WGSL family which DOES consult the
+// indirection table at runtime, so the per-frame `write_buffer` is
+// load-bearing again.
 // -----------------------------------------------------------------------------
+
+/// Render-app `Render::Queue` system — upload the live `window_indirection`
+/// page table from `StreamingExtractRender::window_indirection` (the CPU
+/// mirror of `WindowedSlotMap::indirection_buffer()`, populated by the
+/// extract schedule) into `WorldGpu::window_indirection_buffer`.
+///
+/// **Why per-frame, not build-once (design § 1.5 / § 5.3 / § 8):** the
+/// indirection table is rebuilt by `WindowedSlotMap::set_origin` on every
+/// window-origin shift. The GPU table the producer + renderer read MUST be
+/// *this frame's* table — a build-once upload, or one that lags the camera
+/// by a frame, reintroduces symptom 2 (the streamed world appears to slide
+/// on every reposition). The CPU `window_indirection` is re-extracted to
+/// the render world every frame (`extract_streaming_state`), so this
+/// `write_buffer` always carries the current-frame origin's table.
+///
+/// **Ordering:** runs in `RenderSystems::Queue`, the same set as
+/// [`clear_streaming_bound_slots`]. Both write GPU storage buffers and both
+/// complete before the `naadf_gpu_producer_node` (in `Core3d::PostProcess`)
+/// and the renderer's render-graph pass — so the producer's
+/// `streaming_chunk_index_cc` writes and the renderer's
+/// `streaming_chunk_index` reads both see this frame's table. Order between
+/// the two `Queue` systems does not matter (disjoint buffers).
+///
+/// Ported from OLD `streaming/noise_dispatch.rs::upload_window_indirection`,
+/// adapted to source the GPU buffer from `WorldGpu` (NEW holds the chunk
+/// buffers there) rather than OLD's `ConstructionGpu`.
+pub fn upload_window_indirection(
+    world_gpu: Option<bevy::prelude::Res<crate::render::prepare::WorldGpu>>,
+    streaming_extract: Option<bevy::prelude::Res<StreamingExtractRender>>,
+    render_queue: bevy::prelude::Res<RenderQueue>,
+) {
+    let (Some(world_gpu), Some(s)) = (world_gpu, streaming_extract) else {
+        // `WorldGpu` not yet allocated (build-once, 1-3 frames on
+        // cold-start) or the extract has not run yet — skip; the next
+        // frame uploads the real table.
+        return;
+    };
+    if !s.streaming_mode_active {
+        return;
+    }
+    if s.window_indirection.is_empty() {
+        return;
+    }
+    // Upload ONLY into the real 512-entry streaming table. Until
+    // `prepare_construction` has allocated it (it does so the first frame
+    // `streaming_mode_active` is observed), `window_indirection_buffer`
+    // still points at the 1-u32 placeholder — writing 512 u32s into a
+    // 4-byte buffer would be an out-of-bounds `write_buffer`. Guarding on
+    // `window_indirection_streaming` is the explicit "real table exists"
+    // gate; `prepare_construction` (PrepareResources) runs before this
+    // system (Queue) in the same frame, so the table is ready the same
+    // frame streaming activates.
+    let Some(real) = world_gpu.window_indirection_streaming.as_ref() else {
+        return;
+    };
+    render_queue.write_buffer(real, 0, bytemuck::cast_slice(&s.window_indirection));
+}
 
 // -----------------------------------------------------------------------------
 // streaming-world Phase 2.12 — clear-on-bind chunks_buffer system

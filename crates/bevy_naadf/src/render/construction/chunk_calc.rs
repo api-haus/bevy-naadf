@@ -91,8 +91,12 @@ pub fn construction_world_layout_descriptor() -> BindGroupLayoutDescriptor {
                 uniform_buffer_sized(false, Some(params_size)),
                 // hash_coefficients — ro storage (W1 deviation, see file doc).
                 storage_buffer_read_only_sized(false, None),
-                // streaming-v2 Phase 3d (always-streaming reframing,
-                // 2026-05-21) — the `window_indirection` slot (8) is gone.
+                // streaming-v2 Phase 3h — `window_indirection` (slot 8): the
+                // slot-major page table consumed by `chunk_calc.wgsl`'s
+                // `streaming_chunk_index_cc` (W1 producer) and
+                // `world_change.wgsl`'s `streaming_chunk_index_wc` (W2 apply).
+                // This layout is shared by both shaders' `@group(0)`.
+                storage_buffer_read_only_sized(false, None),
             ),
         ),
     )

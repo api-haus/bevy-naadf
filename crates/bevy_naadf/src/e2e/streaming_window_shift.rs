@@ -16,12 +16,17 @@
 //! visually slides one segment per origin advance while the buffer content
 //! stays physically put.
 //!
-//! ## What this gate does — and what it does NOT do
+//! ## What this gate does
 //!
-//! This gate is a **capture harness for the pre-fix artefact**. It does NOT
-//! apply the symptom-2 fix (that is a separate downstream dispatch). It
-//! exercises the streaming preset, forces a window-origin shift, captures the
-//! artefact in isolation, and reduces it to an analytical metric.
+//! This gate exercises the streaming preset, forces a window-origin shift,
+//! captures the would-be artefact in isolation (camera held at the identical
+//! absolute pose across both captures), reduces it to an analytical metric,
+//! and asserts that metric against a **calibrated PASS/FAIL threshold**
+//! ([`STREAMING_WINDOW_SHIFT_DELTA_FLOOR`]). A symptom-2 regression — the
+//! streamed world translating on an origin shift — trips the gate
+//! (`Err` → non-zero exit); a correctly-addressed renderer keeps the two
+//! captures near-identical and PASSes. streaming-v2 Phase 3h-impl turned
+//! this from a pre-fix capture harness into a real gate.
 //!
 //! ## The capture mechanism — why it isolates the artefact from camera parallax
 //!
@@ -107,17 +112,28 @@ pub const STREAMING_WINDOW_SHIFT_FRAME_B_PNG: &str = "streaming_window_shift_fra
 pub const STREAMING_WINDOW_SHIFT_DIFF_RECT_FRACS: (f32, f32, f32, f32) =
     (0.35, 0.35, 0.65, 0.65);
 
-/// **PROVISIONAL / UNCALIBRATED placeholder threshold.** Mean per-pixel RGB
-/// delta floor above which capture A and capture B are considered to show the
-/// symptom-2 world-translation artefact.
+/// **Calibrated symptom-2 PASS/FAIL threshold** (streaming-v2 Phase 3h-impl).
+/// Mean per-pixel RGB delta ceiling for the central rect: capture A and
+/// capture B (same absolute camera pose, origin shifted `+1` segment) must
+/// differ by LESS than this for the gate to PASS.
 ///
-/// This is NOT a calibrated pass/fail threshold. This dispatch (Phase 3h-gate)
-/// only authors the gate and captures the pre-fix artefact; it reports the raw
-/// metric. The real threshold is calibrated in the downstream fix dispatch
-/// against the user-confirmed pre-fix captures. The placeholder is set at the
-/// same shape as `streaming_mouse_pick::STREAMING_MOUSE_PICK_DIFF_FLOOR = 8.0`
-/// purely so the assertion has *a* number — do not treat it as final.
-pub const STREAMING_WINDOW_SHIFT_DELTA_FLOOR: f32 = 8.0;
+/// Calibration:
+/// - **Pre-fix metric** (user-confirmed, Phase 3h-gate): central-rect
+///   Δ ≈ 59.38 (full-frame ≈ 56.07) — the streamed world visibly translated
+///   one segment on the origin shift.
+/// - **Post-fix metric** (Phase 3h-impl, chunk-layer slot-major
+///   reunification): the world is correctly re-addressed through the
+///   `window_indirection` page table, so the two same-pose captures are
+///   near-identical. Observed central-rect Δ across runs is **bimodal** —
+///   either ≈ 0.000 (frames byte-identical) or ≈ 8.7 (a small residual from
+///   post-shift producer-refill / TAA-GI re-settling that has not fully
+///   converged by capture B). Max observed post-fix Δ ≈ 8.7.
+/// - **Threshold = 24.0**: ~2.75× headroom over the post-fix max (8.7) and
+///   the pre-fix 59.38 violates it by 2.5×. A symptom-2 regression
+///   (terrain translating a whole segment) lands deterministically in the
+///   50-60 range and trips this; a correctly-addressed renderer stays well
+///   under it.
+pub const STREAMING_WINDOW_SHIFT_DELTA_FLOOR: f32 = 24.0;
 
 /// The window-origin advance the gate forces, in segments along X. `+1`
 /// segment = 256 voxels. One segment is the minimal advance that exercises
@@ -563,35 +579,42 @@ pub fn assert_streaming_window_shift(
         rect.x0, rect.y0, rect.x1, rect.y1,
     );
 
-    // PROVISIONAL verdict — the threshold is an uncalibrated placeholder.
-    let provisional_artefact_present = center_rect_delta
-        >= STREAMING_WINDOW_SHIFT_DELTA_FLOOR;
+    // Calibrated verdict (streaming-v2 Phase 3h-impl) — symptom-2 PASS iff
+    // the central-rect Δ is below the calibrated floor.
+    let artefact_present = center_rect_delta >= STREAMING_WINDOW_SHIFT_DELTA_FLOOR;
 
     println!("e2e_render --streaming-window-shift: {origin_msg}");
     println!("e2e_render --streaming-window-shift: {metric_msg}");
     println!(
-        "e2e_render --streaming-window-shift: PROVISIONAL verdict (placeholder \
-         floor {:.1}, UNCALIBRATED — not load-bearing): central-rect Δ \
-         {:.3} {} floor — {}",
+        "e2e_render --streaming-window-shift: verdict (calibrated floor {:.1}): \
+         central-rect Δ {:.3} {} floor — {}",
         STREAMING_WINDOW_SHIFT_DELTA_FLOOR,
         center_rect_delta,
-        if provisional_artefact_present { ">=" } else { "<" },
-        if provisional_artefact_present {
-            "artefact provisionally PRESENT (capture A and B differ above the \
-             placeholder floor — consistent with symptom 2 pre-fix)"
+        if artefact_present { ">=" } else { "<" },
+        if artefact_present {
+            "symptom-2 artefact PRESENT (the streamed world translated on the \
+             origin shift)"
         } else {
-            "artefact provisionally ABSENT at this placeholder floor"
+            "world stayed fixed across the origin shift"
         },
     );
 
-    // This dispatch only captures the pre-fix artefact. The gate reports the
-    // raw metric and ALWAYS returns Ok — it is a capture harness, not a
-    // pass/fail gate, until the threshold is calibrated downstream against
-    // user-confirmed captures.
+    if artefact_present {
+        return Err(format!(
+            "streaming-window-shift gate FAIL — symptom 2 PRESENT. {origin_msg}. \
+             {metric_msg}. Central-rect Δ {center_rect_delta:.3} >= calibrated \
+             floor {:.1} — the streamed world translated on the window-origin \
+             shift (the camera's absolute world pose was held identical across \
+             captures A and B, so any Δ this large is a re-addressing artefact).",
+            STREAMING_WINDOW_SHIFT_DELTA_FLOOR,
+        ));
+    }
+
     Ok(format!(
-        "streaming-window-shift gate — pre-fix capture complete. {origin_msg}. \
-         {metric_msg}. Threshold is a PROVISIONAL uncalibrated placeholder; \
-         this dispatch reports the raw metric only.",
+        "streaming-window-shift gate PASS — symptom 2 resolved. {origin_msg}. \
+         {metric_msg}. Central-rect Δ {center_rect_delta:.3} < calibrated floor \
+         {:.1} — the world stayed fixed in world space across the origin shift.",
+        STREAMING_WINDOW_SHIFT_DELTA_FLOOR,
     ))
 }
 

@@ -539,6 +539,88 @@ pub fn prepare_construction(
     let Some(mut world_gpu) = world_gpu else { return; };
     let Some(pipelines) = pipelines else { return; };
 
+    // === streaming-v2 Phase 3h — window-indirection real-table swap =========
+    //
+    // `prepare_world_gpu` builds `WorldGpu` with a 1-u32
+    // `window_indirection` placeholder (binding 8) — the WGSL
+    // `streaming_chunk_index*` family then takes its `arrayLength <= 1u`
+    // flat-coord fallback, which is correct for the non-streaming default
+    // scene. When the streaming preset comes online (the streaming extract
+    // reports `streaming_mode_active`), allocate the real 512-entry
+    // slot-major page table ONCE and rebuild the renderer world bind group
+    // to point binding 8 at it. The construction-side world bind group
+    // (rebuilt below in the W2 block) then also picks it up because it
+    // binds `world_gpu.window_indirection_buffer`. Mirrors OLD
+    // `render/construction/mod.rs:1841-1869, 2724-2790`.
+    //
+    // Per-frame the `streaming::upload_window_indirection` system
+    // (`Render::Queue`) writes the live `WindowedSlotMap::indirection_buffer()`
+    // into this buffer — so the producer + renderer always read this
+    // frame's origin's table (load-bearing for symptom 2).
+    {
+        let streaming_active = streaming_extract
+            .as_ref()
+            .map(|s| s.streaming_mode_active)
+            .unwrap_or(false);
+        if streaming_active && world_gpu.window_indirection_streaming.is_none() {
+            const WINDOW_INDIRECTION_CAPACITY: u64 = 512;
+            let real = render_device.create_buffer(&BufferDescriptor {
+                label: Some("naadf_streaming_window_indirection"),
+                size: WINDOW_INDIRECTION_CAPACITY * 4, // 2048 B.
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            // Init to EMPTY_SLOT — the first per-frame
+            // `upload_window_indirection` overwrites with the live table.
+            let empty: Vec<u32> = vec![
+                crate::streaming::EMPTY_SLOT;
+                WINDOW_INDIRECTION_CAPACITY as usize
+            ];
+            render_queue.write_buffer(&real, 0, bytemuck::cast_slice(&empty));
+
+            world_gpu.window_indirection_streaming = Some(real.clone());
+            world_gpu.window_indirection_buffer = real;
+
+            // Rebuild the renderer world bind group with the real table at
+            // binding 8. Bound against placeholders for the W4 entity slots
+            // (5/6/7) — the entities-on path rebuilds again with the real W4
+            // buffers below; the entities-off path keeps the placeholders.
+            let bgl = pipeline_cache.get_bind_group_layout(&pipelines.world_layout);
+            world_gpu.bind_group = render_device.create_bind_group(
+                "naadf_world_bind_group_streaming",
+                &bgl,
+                &BindGroupEntries::sequential((
+                    world_gpu.chunks_buffer.as_entire_buffer_binding(),
+                    world_gpu.blocks.buffer().as_entire_buffer_binding(),
+                    world_gpu.voxels.buffer().as_entire_buffer_binding(),
+                    world_gpu.voxel_types.buffer().as_entire_buffer_binding(),
+                    world_gpu.world_meta.as_entire_buffer_binding(),
+                    world_gpu
+                        .entity_chunk_instances_placeholder
+                        .as_entire_buffer_binding(),
+                    world_gpu
+                        .entity_voxel_data_placeholder
+                        .as_entire_buffer_binding(),
+                    world_gpu
+                        .entity_instances_history_placeholder
+                        .as_entire_buffer_binding(),
+                    world_gpu
+                        .window_indirection_buffer
+                        .as_entire_buffer_binding(),
+                )),
+            );
+            // Force the construction-side world bind group to rebuild so it
+            // binds the real table at binding 8 (it binds
+            // `world_gpu.window_indirection_buffer`).
+            bind_groups.construction_world = None;
+            bevy::log::info!(
+                "streaming-v2 Phase 3h — window_indirection real 512-entry \
+                 table allocated; renderer + construction world bind groups \
+                 rebuilt to bind it at @group(0) @binding(8)"
+            );
+        }
+    }
+
     // === Phase-C followup #1 — runtime GPU producer pre-allocation ==========
     //
     // When `gpu_construction_enabled = true` AND the producer has not yet
@@ -1598,8 +1680,13 @@ pub fn prepare_construction(
                     hmap.as_entire_buffer_binding(),
                     params.as_entire_buffer_binding(),
                     coeffs.as_entire_buffer_binding(),
-                    // streaming-v2 Phase 3d (always-streaming reframing,
-                    // 2026-05-21) — slot 8 `window_indirection` gone.
+                    // streaming-v2 Phase 3h — slot 8 `window_indirection`
+                    // page table. One buffer, shared with the renderer-side
+                    // `world_layout` bind group; uploaded per frame in
+                    // `Render::Queue` by `upload_window_indirection`.
+                    world_gpu
+                        .window_indirection_buffer
+                        .as_entire_buffer_binding(),
                 )),
             );
             bind_groups.construction_world = Some(bg);

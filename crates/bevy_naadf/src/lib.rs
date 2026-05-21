@@ -128,25 +128,43 @@ pub enum GridPreset {
 // `pub use settings::canonical::GiSettings;` re-export below preserves all
 // `crate::GiSettings` import sites.
 
-// ─── streaming-v2 Phase 3a — R26 spatial-pointer constants (SSoT) ───────────
+// ─── streaming-v2 Phase 3h — slot-major chunk-layer addressing (SSoT) ───────
 //
-// The streaming preset (lands in 3b under `GridPreset::ProceduralStreaming`)
-// addresses its GPU `chunks` / `blocks` / `voxels` buffers in **slot-major
-// R26 spatial layout** (per `docs/orchestrate/farlands-precision/26-*` design
-// canon). One residency slot owns one world-segment-sized region:
+// The streaming preset (`GridPreset::ProceduralStreaming`) addresses its GPU
+// `chunks` buffer in **slot-major layout** through the `window_indirection`
+// page table: one residency slot owns one world-segment-sized region, and a
+// window-local chunk position resolves to a buffer offset via
 //
-//   `slot_idx * CHUNKS_PER_SLOT + chunk_in_seg_idx`
-//   `slot_idx * CHUNKS_PER_SLOT * BLOCKS_PER_CHUNK + block_pos_flat`
-//   `slot_idx * CHUNKS_PER_SLOT * VOXEL_U32S_PER_CHUNK_BUDGETED
-//     + block_pos_flat * VOXEL_U32S_PER_BLOCK + voxel_pair`
+//   `chunk_idx = slot_idx * CHUNKS_PER_SLOT + chunk_in_seg_idx`
 //
-// These constants are consumed by the WGSL `streaming_chunk_index*` family
-// (`world_data.wgsl`, `world_change.wgsl`, `chunk_calc.wgsl`) AND by the
-// CPU-side residency / snapshot machinery that lands in 3b / 3d. They are
-// derived from [`WORLD_GEN_SEGMENT_SIZE_IN_GROUPS`] + the C# canonical
-// `BlockSize` (4 voxels/side per block, 4 blocks/side per chunk, 4 chunks/side
-// per group) so editing the SSoT base (`world_size.rs`) propagates here
-// without manual recomputation.
+// where `slot_idx = window_indirection[pack(seg_local)]`. The page table is
+// the indirection that keeps resident terrain addressable across window-origin
+// shifts (`WindowedSlotMap::set_origin` rebuilds the table, never moves slot
+// content).
+//
+// This formula is consumed by the WGSL `streaming_chunk_index*` family —
+// `chunk_calc.wgsl::streaming_chunk_index_cc` (W1 producer chunk write),
+// `world_change.wgsl::streaming_chunk_index_wc` (W2 apply path), and
+// `world_data.wgsl::streaming_chunk_index` (renderer read) — all reading the
+// `window_indirection` GPU buffer (`@group(0) @binding(8)`, uploaded per
+// frame by `streaming::upload_window_indirection`). The CPU SSoT mirror is
+// `streaming::chunk_index::streaming_chunk_index`; the
+// `cpu_and_wgsl_chunk_index_agree` test pins the cross-language invariant
+// against the real shader text.
+//
+// Phase 3h scope NOTE: the chunk-layer reunification is slot-major as above.
+// The block/voxel layer is OUT of Phase 3h scope (user decision, 2026-05-21,
+// "chunk layer only") — NEW's GPU producer/renderer keep an append-cursor +
+// hash-map block/voxel allocator with the block pointer baked into the chunk
+// word and the renderer pointer-following it. The `BLOCKS_PER_CHUNK` /
+// `VOXEL_U32S_PER_CHUNK_BUDGETED` slot-major formulas below describe the R26
+// pure-spatial design canon, NOT the current NEW block/voxel allocator —
+// block/voxel allocator consolidation is a routed follow-up phase.
+//
+// The constants are derived from [`WORLD_GEN_SEGMENT_SIZE_IN_GROUPS`] + the
+// C# canonical `BlockSize` (4 voxels/side per block, 4 blocks/side per chunk,
+// 4 chunks/side per group) so editing the SSoT base (`world_size.rs`)
+// propagates here without manual recomputation.
 
 /// Chunks per residency slot (one slot = one world segment).
 ///

@@ -139,11 +139,54 @@ var<uniform> params: ConstructionParams;
 @group(0) @binding(7)
 var<storage, read> hash_coefficients: array<u32>;
 
-// streaming-v2 Phase 3d (always-streaming reframing, 2026-05-21) — the
-// former `window_indirection` binding + `streaming_chunk_index_cc` helper
-// are dropped. `chunk_calc.wgsl` writes `chunks` via the W1 entry points'
-// existing `chunk_pos`-based flat addressing (`textureStore` → `chunks[...]`
-// after the web-WebGPU migration); no helper is consulted at runtime.
+// streaming-v2 Phase 3h — window indirection table restored (chunk-layer
+// reunification). Maps a window-local segment pack index to a residency
+// slot index; the chunk-layer addressing is slot-major
+// (`slot * 4096 + chunk_in_seg_idx`). Ported as-is from OLD
+// `feat/streaming-world`. The `arrayLength(&window_indirection) <= 1u`
+// flat-fallback branch is KEPT verbatim from OLD: production binds the real
+// 512-entry table so the branch is dead at runtime, but the W1/W2 headless
+// GPU-oracle unit tests (`world_change.rs::build_fixture_4x4x4`,
+// `validation.rs` tests_w1) bind a 1-u32 placeholder and depend on the
+// flat fallback — dropping it breaks those tests for zero production gain.
+@group(0) @binding(8)
+var<storage, read> window_indirection: array<u32>;
+
+// streaming-v2 Phase 3h — translate a window-local chunk-coord through the
+// indirection table to its slot-indexed position in `chunks`. Ported
+// as-is from OLD `chunk_calc.wgsl:142-168`. Producer-side `chunk_pos` is
+// window-local (`group_id + params.chunk_offset`, `chunk_offset` is the
+// window-local segment position × 16 — `producer.rs`), so
+// `seg_local = chunk_pos / 16` is window-local and `pack` lands inside the
+// 512-entry table. Returns `0xFFFFFFFFu` (EMPTY_SLOT) on a page-fault —
+// callers must guard.
+fn streaming_chunk_index_cc(chunk_pos: vec3<u32>) -> u32 {
+    if (arrayLength(&window_indirection) <= 1u) {
+        return chunk_pos.x
+             + chunk_pos.y * params.size_in_chunks.x
+             + chunk_pos.z * params.size_in_chunks.x * params.size_in_chunks.y;
+    }
+    let chunks_per_seg: u32 = 16u;
+    let seg_local = vec3<u32>(
+        chunk_pos.x / chunks_per_seg,
+        chunk_pos.y / chunks_per_seg,
+        chunk_pos.z / chunks_per_seg,
+    );
+    let chunk_in_seg = vec3<u32>(
+        chunk_pos.x % chunks_per_seg,
+        chunk_pos.y % chunks_per_seg,
+        chunk_pos.z % chunks_per_seg,
+    );
+    let local_pack = seg_local.x + seg_local.y * 16u + seg_local.z * (16u * 2u);
+    let slot = window_indirection[local_pack];
+    if (slot == 0xFFFFFFFFu) {
+        return 0xFFFFFFFFu;
+    }
+    let chunk_in_seg_idx = chunk_in_seg.x
+        + chunk_in_seg.y * chunks_per_seg
+        + chunk_in_seg.z * chunks_per_seg * chunks_per_seg;
+    return slot * 4096u + chunk_in_seg_idx;
+}
 
 // ─── boundsCommon.fxh helpers (inlined per file header note) ──────────────────
 
@@ -446,16 +489,15 @@ fn calc_block_from_raw_data(
         }
         // Web-WebGPU migration: chunks is `array<vec2<u32>>`. Write `.x =
         // state`, `.y = 0u` (no `#ifdef ENTITIES` here; W4's `entity_update`
-        // owns the `.y` channel — `15-design-c.md` §1.7). Indexing uses the
-        // x-fastest flatten over the full world chunk extent (`size_in_chunks`),
-        // inlined to match the codebase pattern (`chunk_index_in_segment`
-        // above is also inlined; `common.wgsl::flatten_index` is the canonical
-        // form, naga-oil composable imports are inconsistent across versions
-        // — see file header comment block).
-        let chunk_idx = chunk_pos.x
-            + chunk_pos.y * params.size_in_chunks.x
-            + chunk_pos.z * params.size_in_chunks.x * params.size_in_chunks.y;
-        chunks[chunk_idx] = vec2<u32>(state, 0u);
+        // owns the `.y` channel — `15-design-c.md` §1.7).
+        // streaming-v2 Phase 3h — route the write through
+        // `streaming_chunk_index_cc` (slot-major indirection) so the producer
+        // writes `chunks` at the same slot-indexed address the renderer +
+        // W2 apply path read. Guard the EMPTY_SLOT page-fault sentinel.
+        let chunk_idx = streaming_chunk_index_cc(chunk_pos);
+        if (chunk_idx != 0xFFFFFFFFu) {
+            chunks[chunk_idx] = vec2<u32>(state, 0u);
+        }
     }
 
     workgroupBarrier();

@@ -141,8 +141,11 @@ pub fn prepare_world_gpu(
                     world_gpu
                         .entity_instances_history_placeholder
                         .as_entire_buffer_binding(),
-                    // streaming-v2 Phase 3d (always-streaming reframing,
-                    // 2026-05-21) — slot 8 `window_indirection` gone.
+                    // streaming-v2 Phase 3h — slot 8 `window_indirection`
+                    // page table.
+                    world_gpu
+                        .window_indirection_buffer
+                        .as_entire_buffer_binding(),
                 )),
             );
             world_gpu.bind_group = new_bind_group;
@@ -539,13 +542,27 @@ pub fn prepare_world_gpu(
         mapped_at_creation: false,
     });
 
+    // streaming-v2 Phase 3h — the `window_indirection` placeholder
+    // (`@group(0) @binding(8)`). A 1-u32 buffer: in the WGSL
+    // `streaming_chunk_index*` family, `arrayLength(&window_indirection) <=
+    // 1u` short-circuits to the flat-coord layout — correct for the
+    // non-streaming default scene. The streaming preset replaces this with
+    // the real 512-entry table via `prepare_construction`'s rebuild
+    // (`window_indirection_streaming`). Mirrors OLD's
+    // `window_indirection_placeholder`.
+    let window_indirection_placeholder = render_device.create_buffer(&BufferDescriptor {
+        label: Some("naadf_streaming_window_indirection_placeholder"),
+        size: 4, // exactly one u32 — the `arrayLength <= 1u` flat-fallback gate.
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
     // --- @group(0) bind group ----------------------------------------------
-    // Phase-C wave-3 — `world_layout` now has 8 bindings; slots 5/6/7 are the
-    // W4 entity-track read-only buffers. Bound to placeholders here; the
-    // construction-side `prepare_construction` may rebuild this bind group with
-    // the real W4 buffers when `ConstructionConfig.entities_enabled = true`.
-    // streaming-v2 Phase 3d (always-streaming reframing, 2026-05-21) — the
-    // former `window_indirection` slot (8) is gone.
+    // Phase-C wave-3 — `world_layout` slots 5/6/7 are the W4 entity-track
+    // read-only buffers. Bound to placeholders here; the construction-side
+    // `prepare_construction` may rebuild this bind group with the real W4
+    // buffers when `ConstructionConfig.entities_enabled = true`.
+    // streaming-v2 Phase 3h — slot 8 is the `window_indirection` page table.
     let bind_group = render_device.create_bind_group(
         "naadf_world_bind_group",
         &pipeline_cache.get_bind_group_layout(&pipelines.world_layout),
@@ -558,6 +575,7 @@ pub fn prepare_world_gpu(
             placeholder_entity_chunk_instances.as_entire_buffer_binding(),
             placeholder_entity_voxel_data.as_entire_buffer_binding(),
             placeholder_entity_instances_history.as_entire_buffer_binding(),
+            window_indirection_placeholder.as_entire_buffer_binding(),
         )),
     );
 
@@ -572,6 +590,9 @@ pub fn prepare_world_gpu(
         entity_chunk_instances_placeholder: placeholder_entity_chunk_instances,
         entity_voxel_data_placeholder: placeholder_entity_voxel_data,
         entity_instances_history_placeholder: placeholder_entity_instances_history,
+        window_indirection_buffer: window_indirection_placeholder.clone(),
+        window_indirection_placeholder,
+        window_indirection_streaming: None,
     });
     // Build-once consumed. Drop the staging resource so its ~48 MiB on
     // Oasis is reclaimed and no future code path can accidentally re-read
@@ -617,8 +638,8 @@ pub(crate) fn rebuild_world_bind_group_with_entities(
             entity_chunk_instances.as_entire_buffer_binding(),
             entity_voxel_data.as_entire_buffer_binding(),
             entity_instances_history.as_entire_buffer_binding(),
-            // streaming-v2 Phase 3d (always-streaming reframing,
-            // 2026-05-21) — slot 8 `window_indirection` gone.
+            // streaming-v2 Phase 3h — slot 8 `window_indirection` page table.
+            world_gpu.window_indirection_buffer.as_entire_buffer_binding(),
         )),
     )
 }

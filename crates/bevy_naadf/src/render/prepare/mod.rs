@@ -89,6 +89,30 @@ pub struct WorldGpu {
     pub entity_voxel_data_placeholder: Buffer,
     /// Phase-C wave-3 — placeholder for `entity_instances_history` (slot 7).
     pub entity_instances_history_placeholder: Buffer,
+    /// streaming-v2 Phase 3h — the buffer **currently bound** at
+    /// `@group(0) @binding(8)` (`window_indirection`) of both the renderer
+    /// `world_layout` and the construction `construction_world_layout`.
+    ///
+    /// [`prepare_world_gpu`] allocates a **1-u32 placeholder** here by
+    /// default — `arrayLength(&window_indirection) <= 1u` in the WGSL
+    /// `streaming_chunk_index*` family then short-circuits to the
+    /// flat-coord layout, which is correct for the non-streaming default
+    /// scene. When the streaming preset comes online, `prepare_construction`
+    /// allocates the real `512 * 4 = 2048`-byte table into
+    /// [`window_indirection_streaming`] and rebuilds the world bind group to
+    /// point this field at it. Mirrors OLD's `window_indirection_buffer` +
+    /// `window_indirection_placeholder` pair.
+    pub window_indirection_buffer: Buffer,
+    /// streaming-v2 Phase 3h — the placeholder 1-u32 buffer, kept alive so a
+    /// hypothetical streaming-off rebuild can re-seat it without
+    /// reallocating. On the non-streaming default scene this is the same
+    /// buffer [`window_indirection_buffer`] points at.
+    pub window_indirection_placeholder: Buffer,
+    /// streaming-v2 Phase 3h — the real `512`-entry slot-major page table.
+    /// `None` until the streaming preset is detected; allocated +
+    /// per-frame-uploaded by the streaming systems. When `Some`,
+    /// [`window_indirection_buffer`] is rebuilt to point here.
+    pub window_indirection_streaming: Option<Buffer>,
 }
 
 /// The per-frame GPU resources (`03-design.md` §4.4 — render-world `FrameGpu`

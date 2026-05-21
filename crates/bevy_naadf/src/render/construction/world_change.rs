@@ -649,6 +649,20 @@ mod tests {
             mapped_at_creation: false,
         });
         let coeffs_buf = mk_storage("w2_coeffs", 1);
+        // streaming-v2 Phase 3h — window_indirection (binding 8). Exactly a
+        // 1-u32 (4-byte) buffer: `arrayLength(&window_indirection) <= 1u`
+        // short-circuits `streaming_chunk_index_wc` to the flat-coord
+        // fallback, which is what this non-streaming 4×4×4 fixture's CPU
+        // oracle expects. Production binds the real 512-entry table.
+        // NOTE: created directly, NOT via `mk_storage` — that helper floors
+        // every allocation at 64 B (16 u32s), which would make
+        // `arrayLength` 16 and wrongly take the slot-major branch.
+        let window_indirection_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("w2_window_indirection_placeholder"),
+            size: 4, // exactly one u32.
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         // params uniform.
         let params = GpuConstructionParams {
@@ -763,6 +777,7 @@ mod tests {
                 hmap_buf.as_entire_buffer_binding(),
                 params_buf.as_entire_buffer_binding(),
                 coeffs_buf.as_entire_buffer_binding(),
+                window_indirection_buf.as_entire_buffer_binding(),
             )),
         );
         let change_bg = device.create_bind_group(

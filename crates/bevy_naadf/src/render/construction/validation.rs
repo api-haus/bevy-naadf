@@ -138,6 +138,28 @@ fn voxel_at_block_local(
 /// The runtime path here mirrors the `tests_w1::gpu_algorithm1_vs_cpu_bit_exact`
 /// unit test exactly; the helper exists so both the test + the e2e CLI flag
 /// run the same code.
+/// streaming-v2 Phase 3h — build the 1-u32 `window_indirection` placeholder
+/// buffer for `construction_world_layout`'s binding 8.
+///
+/// The W1/W2 headless GPU-oracle fixtures here build small *non-streaming*
+/// test worlds; `streaming_chunk_index_cc` / `streaming_chunk_index_wc`
+/// short-circuit to the flat-coord layout when
+/// `arrayLength(&window_indirection) <= 1u`. A 1-u32 buffer satisfies the
+/// binding layout and triggers that flat fallback — which is the addressing
+/// the CPU oracles expect. Production binds the real 512-entry table
+/// (`WorldGpu::window_indirection_buffer`).
+fn make_window_indirection_placeholder(
+    device: &bevy::render::renderer::RenderDevice,
+) -> bevy::render::render_resource::Buffer {
+    use bevy::render::render_resource::{BufferDescriptor, BufferUsages};
+    device.create_buffer(&BufferDescriptor {
+        label: Some("naadf_w1w2_window_indirection_placeholder"),
+        size: 4, // one u32 — `arrayLength <= 1u` flat-fallback gate.
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
 pub fn validate_gpu_construction() -> Result<usize, String> {
     use bevy::app::App;
     use bevy::asset::{AssetPlugin, Assets};
@@ -322,6 +344,10 @@ pub fn validate_gpu_construction() -> Result<usize, String> {
     let render_app = app.get_sub_app(RenderApp).unwrap();
     let cache = render_app.world().resource::<PipelineCache>();
     let bgl = cache.get_bind_group_layout(&layout);
+    // streaming-v2 Phase 3h — window_indirection (binding 8). 1-u32
+    // placeholder so `arrayLength(&window_indirection) <= 1u` flat-fallback
+    // fires (this is a non-streaming W1 oracle fixture).
+    let window_indirection_ph = make_window_indirection_placeholder(&device);
     let bind_group = device.create_bind_group(
         "validate_bind_group",
         &bgl,
@@ -334,6 +360,7 @@ pub fn validate_gpu_construction() -> Result<usize, String> {
             gpu_hash_map.as_entire_buffer_binding(),
             params_buffer.as_entire_buffer_binding(),
             gpu_coeffs.as_entire_buffer_binding(),
+            window_indirection_ph.as_entire_buffer_binding(),
         )),
     );
 
@@ -1285,6 +1312,7 @@ pub fn validate_gpu_construction_production_scale() -> Result<String, String> {
         )),
     );
     let calc_bgl = cache.get_bind_group_layout(&calc_layout);
+    let window_indirection_ph = make_window_indirection_placeholder(&device);
     let calc_bg = device.create_bind_group(
         "prod_calc_bg",
         &calc_bgl,
@@ -1297,6 +1325,7 @@ pub fn validate_gpu_construction_production_scale() -> Result<String, String> {
             gpu_hash_map.as_entire_buffer_binding(),
             calc_params_buf.as_entire_buffer_binding(),
             gpu_coeffs.as_entire_buffer_binding(),
+            window_indirection_ph.as_entire_buffer_binding(),
         )),
     );
 
@@ -2045,6 +2074,7 @@ fn run_one_fixture_byte_diff(
     let render_app = app.get_sub_app(RenderApp).unwrap();
     let cache = render_app.world().resource::<PipelineCache>();
     let bgl = cache.get_bind_group_layout(&layout);
+    let window_indirection_ph = make_window_indirection_placeholder(&device);
     let bind_group = device.create_bind_group(
         "scaled_bind_group",
         &bgl,
@@ -2057,6 +2087,7 @@ fn run_one_fixture_byte_diff(
             gpu_hash_map.as_entire_buffer_binding(),
             params_buffer.as_entire_buffer_binding(),
             gpu_coeffs.as_entire_buffer_binding(),
+            window_indirection_ph.as_entire_buffer_binding(),
         )),
     );
 
@@ -2542,6 +2573,7 @@ fn run_one_fixture_multiseg_byte_diff(
     let render_app = app.get_sub_app(RenderApp).unwrap();
     let cache = render_app.world().resource::<PipelineCache>();
     let bgl = cache.get_bind_group_layout(&layout);
+    let window_indirection_ph = make_window_indirection_placeholder(&device);
     let bind_group = device.create_bind_group(
         "ms_bind_group",
         &bgl,
@@ -2554,6 +2586,7 @@ fn run_one_fixture_multiseg_byte_diff(
             gpu_hash_map.as_entire_buffer_binding(),
             params_buffer.as_entire_buffer_binding(),
             gpu_coeffs.as_entire_buffer_binding(),
+            window_indirection_ph.as_entire_buffer_binding(),
         )),
     );
 
@@ -3285,6 +3318,7 @@ fn run_one_tiled_byte_diff(
         )),
     );
     let calc_bgl = cache.get_bind_group_layout(&calc_layout);
+    let window_indirection_ph = make_window_indirection_placeholder(&device);
     let calc_bg = device.create_bind_group(
         "tile_calc_bg",
         &calc_bgl,
@@ -3297,6 +3331,7 @@ fn run_one_tiled_byte_diff(
             gpu_hash_map.as_entire_buffer_binding(),
             calc_params_buf.as_entire_buffer_binding(),
             gpu_coeffs.as_entire_buffer_binding(),
+            window_indirection_ph.as_entire_buffer_binding(),
         )),
     );
 
@@ -3871,6 +3906,7 @@ fn run_oasis_segment_byte_diff(
         )),
     );
     let calc_bgl = cache.get_bind_group_layout(&calc_layout);
+    let window_indirection_ph = make_window_indirection_placeholder(&device);
     let calc_bg = device.create_bind_group(
         "oasis_calc_bg",
         &calc_bgl,
@@ -3883,6 +3919,7 @@ fn run_oasis_segment_byte_diff(
             gpu_hash_map.as_entire_buffer_binding(),
             calc_params_buf.as_entire_buffer_binding(),
             gpu_coeffs.as_entire_buffer_binding(),
+            window_indirection_ph.as_entire_buffer_binding(),
         )),
     );
 
@@ -5417,6 +5454,8 @@ mod tests_w1 {
         let render_app = app.get_sub_app(RenderApp).unwrap();
         let cache = render_app.world().resource::<PipelineCache>();
         let bgl = cache.get_bind_group_layout(&layout);
+        let window_indirection_ph =
+            super::make_window_indirection_placeholder(&device);
         let bind_group = device.create_bind_group(
             "w1_construction_world_bind_group",
             &bgl,
@@ -5429,6 +5468,7 @@ mod tests_w1 {
                 gpu_hash_map.as_entire_buffer_binding(),
                 gpu_params.as_entire_buffer_binding(),
                 gpu_hash_coefficients.as_entire_buffer_binding(),
+                window_indirection_ph.as_entire_buffer_binding(),
             )),
         );
 

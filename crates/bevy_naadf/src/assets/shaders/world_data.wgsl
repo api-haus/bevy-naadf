@@ -133,13 +133,65 @@ struct EntityChunkInstance {
 // never read, never written.
 @group(0) @binding(7) var<storage, read> entity_instances_history: array<vec4<u32>>;
 
-// streaming-v2 Phase 3d (always-streaming reframing, 2026-05-21) — the
-// `window_indirection` binding (slot 8) + the `streaming_chunk_index` /
-// `streaming_chunk_load` indirection helpers that previously lived here
-// were dead code. Per user directive "the app is always streaming, there
-// is no going back" the dual-mode mode-gate is dropped: the producer
-// writes `chunks` at flat-spatial positions, the renderer reads them at
-// the same flat-spatial positions, and no shader ever consulted the
-// indirection table at runtime. Renderer-side reads use the standard
-// `flatten_index(chunk_pos, size_in_chunks.x, size_in_chunks.x * .y)`
-// from `common.wgsl` directly.
+// streaming-v2 Phase 3h — window indirection table restored (chunk-layer
+// reunification). Maps `pack(seg_local_xyz)` to a residency slot index, or
+// `0xFFFFFFFFu` (EMPTY_SLOT) for "no segment bound at this window-local
+// position". Fixed 512 u32 (= WORLD_SIZE_IN_SEGMENTS.x*y*z = 16*2*16).
+// Ported as-is from OLD `feat/streaming-world`. The flat-fallback branch
+// gates on `arrayLength(&window_indirection) <= 1u` instead of OLD's
+// `world_meta.streaming_active == 0u` — NEW removed `streaming_active` from
+// `GpuWorldMeta`, so the table-length gate is the portable equivalent
+// (production binds the real 512-entry table; the branch is dead at
+// runtime).
+@group(0) @binding(8) var<storage, read> window_indirection: array<u32>;
+
+// streaming-v2 Phase 3h — translate a window-local chunk-coord through the
+// indirection table to its slot-indexed position in `chunks`. The renderer
+// camera is pre-translated to window-local frame by `track_and_pin_camera`,
+// so `chunk_pos` is window-local and `seg_local = chunk_pos / 16` lands
+// inside the 512-entry table. Returns `0xFFFFFFFFu` ("no chunk") on a
+// page-fault (empty slot) — callers treat that as uniform-empty / sky.
+// Ported as-is from OLD `world_data.wgsl:166-200`.
+fn streaming_chunk_index(chunk_pos: vec3<u32>) -> u32 {
+    if (arrayLength(&window_indirection) <= 1u) {
+        return chunk_pos.x
+             + chunk_pos.y * world_meta.size_in_chunks.x
+             + chunk_pos.z * world_meta.size_in_chunks.x * world_meta.size_in_chunks.y;
+    }
+    let chunks_per_seg_x: u32 = 16u;
+    let chunks_per_seg_y: u32 = 16u;
+    let chunks_per_seg_z: u32 = 16u;
+    let seg_local = vec3<u32>(
+        chunk_pos.x / chunks_per_seg_x,
+        chunk_pos.y / chunks_per_seg_y,
+        chunk_pos.z / chunks_per_seg_z,
+    );
+    let chunk_in_seg = vec3<u32>(
+        chunk_pos.x % chunks_per_seg_x,
+        chunk_pos.y % chunks_per_seg_y,
+        chunk_pos.z % chunks_per_seg_z,
+    );
+    // pack(local_xyz) for WINDOW_SIZE = (16, 2, 16).
+    let local_pack = seg_local.x + seg_local.y * 16u + seg_local.z * (16u * 2u);
+    let slot = window_indirection[local_pack];
+    if (slot == 0xFFFFFFFFu) {
+        return 0xFFFFFFFFu; // empty — caller treats as sky.
+    }
+    let chunks_per_seg_total: u32 = 4096u; // 16^3.
+    let chunk_in_seg_idx = chunk_in_seg.x
+        + chunk_in_seg.y * chunks_per_seg_x
+        + chunk_in_seg.z * chunks_per_seg_x * chunks_per_seg_y;
+    return slot * chunks_per_seg_total + chunk_in_seg_idx;
+}
+
+// streaming-v2 Phase 3h — load the `chunks` vec2<u32> at the
+// streaming-translated position, returning `vec2(0u, 0u)` (the
+// "uniform empty" chunk state) on an EMPTY_SLOT page-fault. Ported from
+// OLD `world_data.wgsl:230-236`.
+fn streaming_chunk_load(chunk_pos: vec3<u32>) -> vec2<u32> {
+    let idx = streaming_chunk_index(chunk_pos);
+    if (idx == 0xFFFFFFFFu) {
+        return vec2<u32>(0u, 0u);
+    }
+    return chunks[idx];
+}

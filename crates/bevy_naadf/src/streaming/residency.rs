@@ -662,7 +662,7 @@ pub fn residency_driver(
     // upstream by the `is_in_window` window bounds + the `resident` set
     // diff at Pass 2).
     for w in pending {
-        let Some((slot, _gen)) = residency.window.allocate_and_bind(w) else {
+        let Some((slot, gen)) = residency.window.allocate_and_bind(w) else {
             // No empty slots left this frame — leave the rest for the next
             // tick (they'll re-enter `pending` because the target set still
             // includes them).
@@ -685,7 +685,22 @@ pub fn residency_driver(
         // "indirection points at slot whose chunks_buffer still holds
         // the previously-evicted segment's data" race (the ghost-of-
         // old-terrain bug from `03p-diagnosis-remaining-bugs.md` § Bug 1).
-        residency.clear_on_bind_queue.push(slot);
+        //
+        // streaming-v2 Phase 3h — gate on `gen >= 2` (a genuine REBIND).
+        // `generation_of` returns 1 after a slot's first-ever bind and is
+        // bumped on every subsequent `allocate_and_bind`. A cold-start
+        // free→bound slot (`gen == 1`) has NO stale data — wgpu
+        // zero-initialises every buffer — so it needs no clear. Clearing
+        // it is not just redundant: post-3h the producer writes the
+        // `chunks` slot region slot-major (the same bytes the clear
+        // zeroes), and the cold-start clear races the producer's one-shot
+        // fill and wipes the freshly-generated terrain. Only genuine
+        // rebinds (`gen >= 2`) — slots that held a now-evicted segment's
+        // data — need the anti-ghost clear, and those re-dispatch through
+        // the producer so the clear-then-fill ordering holds.
+        if gen >= 2 {
+            residency.clear_on_bind_queue.push(slot);
+        }
         // Don't push to admissions_this_frame yet — the budget gate below
         // caps it. Bound slots that aren't in admissions_this_frame are
         // implicitly Generating (per D4).

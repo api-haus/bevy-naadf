@@ -48,9 +48,7 @@ use bevy::render::{ExtractSchedule, Render, RenderApp, RenderSystems};
 pub use camera::{
     install_streaming_camera_position, track_and_pin_camera, CameraAbsolutePosition,
 };
-pub use chunk_index::{
-    streaming_chunk_index, streaming_chunk_index_from_indirection, EMPTY_SLOT_IDX,
-};
+pub use chunk_index::{streaming_chunk_index, EMPTY_SLOT_IDX};
 pub use chunk_source::{
     ChunkSource, NoiseChunkSource, ProceduralStaticActive, SegmentSourceKind,
 };
@@ -69,6 +67,7 @@ pub use noise_dispatch::{
     push_pending_admissions,
     queue_noise_terrain_pipeline, queue_noise_terrain_pipeline_with_handle,
     seed_noise_terrain_shader, clear_streaming_bound_slots,
+    upload_window_indirection,
     NoiseTerrainParams,
     StreamingExtractRender, StreamingShaderHandle, NOISE_TERRAIN_SHADER_PATH,
     NOISE_TERRAIN_SHADER_SRC,
@@ -374,10 +373,17 @@ impl Plugin for StreamingPlugin {
             .init_resource::<pick_readback::GpuPickReadback>()
             .add_systems(ExtractSchedule, pick_readback::tick_pick_readback)
             .add_systems(ExtractSchedule, extract_streaming_state)
-            // streaming-v2 Phase 3d (always-streaming reframing,
-            // 2026-05-21) — the former `upload_window_indirection` system
-            // is dropped (the indirection table was never consulted by any
-            // shader at runtime).
+            // streaming-v2 Phase 3h (chunk-layer reunification) — the
+            // `upload_window_indirection` system is restored. It uploads
+            // the live slot-major page table to
+            // `WorldGpu::window_indirection_buffer` every frame in
+            // `Render::Queue`, AFTER the extract schedule has populated
+            // `StreamingExtractRender::window_indirection` from the
+            // (post-`set_origin`) `WindowedSlotMap`, and BEFORE the
+            // producer + renderer dispatches consume the world bind group.
+            // Per-frame is load-bearing: a build-once upload, or one
+            // lagging the camera by a frame, reintroduces symptom 2 (the
+            // streamed world sliding on every reposition).
             //
             // streaming-world Phase 2.12 (`02e-design-phase-2-12.md` § B,
             // MUST-1) — zero `chunks_buffer` slot regions the same frame
@@ -389,7 +395,9 @@ impl Plugin for StreamingPlugin {
             // (`03p-diagnosis-remaining-bugs.md` § Bug 1).
             .add_systems(
                 Render,
-                clear_streaming_bound_slots.in_set(RenderSystems::Queue),
+                (upload_window_indirection, clear_streaming_bound_slots)
+                    .chain()
+                    .in_set(RenderSystems::Queue),
             );
     }
 }
