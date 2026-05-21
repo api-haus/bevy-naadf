@@ -35,7 +35,7 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
 use crate::editor::hud::EditorHudRoot;
-use crate::streaming::{Residency, WorldDataSnapshot};
+use crate::streaming::Residency;
 use crate::voxel::VoxelTypeId;
 use crate::world::data::{RayHit, WorldData};
 
@@ -111,13 +111,12 @@ impl Default for EditorState {
 /// streaming-v2 Phase 3c — added as part of the pure-function refactor
 /// (approved divergence § 6.4 of `01-context.md`); production behaviour
 /// unchanged. The streaming_mouse_pick e2e gate reads `hover_hit` +
-/// `brush_fired` to discriminate the pre-fix bug ("ray_traversal returned
-/// None on streaming because the snapshot is empty") from a post-fix PASS.
+/// `brush_fired` for its analytical assertions.
 #[derive(Debug, Clone, Default)]
 pub struct EditDispatchResult {
     /// The `ray_traversal` result for this frame's cursor pose. `None`
-    /// means the ray missed all terrain (or the streaming-mouse-pick bug
-    /// is firing). Production callers cache this in `state.last_hover_hit`.
+    /// means the ray missed all terrain. Production callers cache this in
+    /// `state.last_hover_hit`.
     pub hover_hit: Option<RayHit>,
     /// `true` iff a brush was actually dispatched this call. Distinct from
     /// `hover_hit.is_some()` — a hit may not produce a brush dispatch if
@@ -141,9 +140,9 @@ pub struct EditDispatchResult {
 /// Phase 3c, approved divergence § 6.4).
 ///
 /// Inputs:
-/// - `world_data`, `state`, `residency`, `snapshot`: same SystemParam shape
-///   as `apply_edit_tool` (`&mut` for mutation, `Option<&Residency>` /
-///   `Option<&WorldDataSnapshot>` for the streaming/non-streaming branch).
+/// - `world_data`, `state`, `residency`: same SystemParam shape as
+///   `apply_edit_tool` (`&mut` for mutation, `Option<&Residency>` threaded
+///   to `ray_traversal` + the brushes for the streaming page-table).
 /// - `camera`, `cam_gxf`: the Camera3d entity's components.
 /// - `cursor_pos`: viewport-space cursor coord in logical pixels (same
 ///   value as `Window::cursor_position()` returns).
@@ -164,7 +163,6 @@ pub fn pick_and_dispatch_brush(
     cam_gxf: &GlobalTransform,
     cursor_pos: Vec2,
     residency: Option<&Residency>,
-    snapshot: Option<&WorldDataSnapshot>,
     lmb_pressed: bool,
     lmb_just_pressed: bool,
     time_delta_secs: f32,
@@ -172,8 +170,7 @@ pub fn pick_and_dispatch_brush(
     let Some(ray) = ray::screen_to_ray(camera, cam_gxf, cursor_pos) else {
         return EditDispatchResult::default();
     };
-    state.last_hover_hit =
-        world_data.ray_traversal(ray.origin, ray.dir, residency, snapshot);
+    state.last_hover_hit = world_data.ray_traversal(ray.origin, ray.dir, residency);
 
     // LMB handling.
     if !lmb_pressed {
@@ -238,9 +235,9 @@ pub fn pick_and_dispatch_brush(
     let is_erase = state.is_erase;
 
     match state.tool {
-        EditTool::Paint => tools::paint_brush(world_data, pos, radius, ty, residency, snapshot),
-        EditTool::Cube => tools::cube_brush(world_data, pos, radius, ty, is_erase, residency, snapshot),
-        EditTool::Sphere => tools::sphere_brush(world_data, pos, radius, ty, is_erase, residency, snapshot),
+        EditTool::Paint => tools::paint_brush(world_data, pos, radius, ty, residency),
+        EditTool::Cube => tools::cube_brush(world_data, pos, radius, ty, is_erase, residency),
+        EditTool::Sphere => tools::sphere_brush(world_data, pos, radius, ty, is_erase, residency),
     }
 
     state.stroke_just_started = false;
@@ -278,14 +275,9 @@ pub fn apply_edit_tool(
     >,
     // streaming-v2 Phase 3c — `Option<Res<Residency>>` so non-streaming
     // presets (no Residency resource inserted) compile + run unchanged.
+    // Threaded to `ray_traversal` + the brushes for the streaming
+    // `streaming_chunk_index` page-table (port-as-is, OLD `streaming-edit-w2`).
     residency: Option<Res<Residency>>,
-    // streaming-v2 Phase 3c — `Option<Res<WorldDataSnapshot>>` for Option B
-    // snapshot consultation under streaming. Empty at 3c (the readback that
-    // populates it is deferred to 3d); the snapshot's `slot_populated`
-    // bitset returns None for every unpopulated slot, so ray_traversal /
-    // get_voxel_type return None — analytically signalling pre-fix state
-    // to the streaming_mouse_pick gate's assertion.
-    snapshot: Option<Res<WorldDataSnapshot>>,
 ) {
     // Bail if any HUD interactive (tool button / swatch / slider) is engaged —
     // its own click-handler system mutates `EditorState`; the brush must not
@@ -319,7 +311,6 @@ pub fn apply_edit_tool(
         cam_gxf,
         cursor_pos,
         residency.as_deref(),
-        snapshot.as_deref(),
         lmb_pressed,
         lmb_just_pressed,
         time.delta_secs(),

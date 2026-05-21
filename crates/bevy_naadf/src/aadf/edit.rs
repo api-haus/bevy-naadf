@@ -242,50 +242,50 @@ pub fn unpack_chunk_pos(packed: u32) -> [u32; 3] {
 
 /// Port of `EditingHandler.processChunks` (`EditingHandler.cs:75-249`).
 ///
-/// **Runs on the runtime path** (`02f` rearch — this is NOT the diagnostic
-/// "CPU rebuild" that the rearch's headline retires). C# runs the equivalent
-/// per-edit-frame via `EditingHandler.processChunks`; same cost shape (per-
-/// touched-chunk encode, not whole-world). The diagnostic-only artefact
-/// `02f` retires is `recompute_chunk_layer_aadfs` (the WHOLE-WORLD
-/// `O(N_chunks × 31 × 3)` AADF rehash), not this function. See
-/// `02f-design-world-container-rearch.md` R5 for the interpretation note.
+/// **Diagnostic-only path** — production runtime brushes go through
+/// [`crate::world::data::WorldData::set_voxels_batch`] which implements the
+/// hashing-dedup path inline. This function is used by
+/// [`crate::world::data::WorldData::set_voxel`] (single-voxel diagnostic) +
+/// [`crate::world::data::WorldData::set_voxels_batch_oracle`] (slow oracle)
+/// + unit tests.
 ///
-/// For each chunk in `edited_chunks`, hashes its 64 new blocks (the
-/// `edit_data[64*32 = 2048]` window per chunk — 64 blocks × 32 packed-voxel-pair
-/// u32s) and produces the `changed_chunks` / `changed_blocks` / `changed_voxels`
-/// arrays in the NAADF on-wire formats. **Simplified port:** this Rust version
-/// does NOT hash-dedup voxel-block groups (the C# `BlockHashingHandler.AddBlock`
-/// path) — it appends fresh voxel slots for every mixed block. The simplification
-/// is acceptable for W2 because (a) the dedup is a *cursor* optimisation on
-/// `voxels[]` storage, not a correctness requirement, and (b) the GPU
-/// `apply_voxel_change` writes voxels at the pointer the CPU supplies — so as
-/// long as the CPU pointer + GPU pointer agree, the byte layout is correct.
+/// streaming-v2 Phase 3e (port-as-is from OLD `streaming-edit-w2`) — the
+/// pre-R26 `voxel_cursor` / `block_cursor` parameter pair is replaced by a
+/// closure resolver `chunk_idx_for: Fn([u32;3]) -> Option<u32>`. The closure
+/// resolves a world chunk_pos to its R26 spatial chunk_idx; page-faults
+/// (under streaming, edits beyond the resident window) return `None` and the
+/// edit is silently dropped (mirrors `apply_chunk_change`'s `EMPTY_SLOT` skip
+/// in `world_change.wgsl`).
 ///
-/// `voxel_cursor` is the running `block_voxel_count[0]` value (in `u32` units,
-/// i.e. each voxel-pointer claim consumes 32 u32s = 64 voxels). The caller
-/// updates it on success.
-/// `block_cursor` is the running `block_voxel_count[1]` value — each
-/// mixed-block claim consumes 64 u32s.
+/// Spatial pointers are deterministic given `(chunk_pos, block_in_chunk)`;
+/// no cursor accounting. Voxel ptrs are
+/// `chunk_idx * VOXEL_U32S_PER_CHUNK_BUDGETED + block_pos_flat *
+/// VOXEL_U32S_PER_BLOCK`; block ptrs are `chunk_idx * BLOCKS_PER_CHUNK`.
 ///
 /// `edit_data` is the per-chunk edit window: 2048 u32s per edited chunk,
-/// packed in `chunkCalc.fx::calcBlockFromRawData`'s expected layout (block-major
-/// within chunk, 2 voxels per u32, intra-block index = `vx + vy*4 + vz*16`).
+/// packed in `chunkCalc.fx::calcBlockFromRawData`'s expected layout
+/// (block-major within chunk, 2 voxels per u32, intra-block index = `vx +
+/// vy*4 + vz*16`).
 /// `edited_chunks` is the flat list of `(chunk_pos, edit_data_offset)` pairs.
-///
-/// Returns the `EditBatch` ready for upload + the new (voxel_cursor, block_cursor)
-/// pair the caller should write back into `block_voxel_count`.
-pub fn process_edit_batch(
+/// `chunk_idx_for` resolves a chunk world-position to its R26 spatial chunk
+/// index (or `None` on page-fault for streaming).
+pub fn process_edit_batch<F>(
     edit_data: &[u32],
     edited_chunks: &[([u32; 3], u32)], // (chunk_pos, edit_data_offset)
-    voxel_cursor: u32,
-    block_cursor: u32,
-) -> (EditBatch, u32, u32) {
+    chunk_idx_for: F,
+) -> EditBatch
+where
+    F: Fn([u32; 3]) -> Option<u32>,
+{
     let mut batch = EditBatch::default();
-    let mut v_cursor = voxel_cursor;
-    let mut b_cursor = block_cursor;
 
     for &(chunk_pos, edit_offset) in edited_chunks {
         let edit_base = edit_offset as usize;
+        // Resolve R26 spatial chunk index. Page-fault (None) ⇒ drop the
+        // edit silently — mirrors `apply_chunk_change`'s `EMPTY_SLOT` skip.
+        let Some(chunk_idx) = chunk_idx_for(chunk_pos) else {
+            continue;
+        };
         // 64 blocks per chunk, each 32 u32s = 64 voxels.
         let mut new_blocks = [0u32; CELL_CHILDREN];
         let mut all_blocks_same = true;
@@ -317,15 +317,13 @@ pub fn process_edit_batch(
                 let state = if first_type == 0 { 0u32 } else { 1u32 };
                 new_blocks[b] = (first_type as u32) | (state << 30);
             } else {
-                // Mixed — append the 32 packed-voxel-pair u32s to
-                // `changed_voxels`. **Diagnostic-only path** (only
-                // `WorldData::set_voxel` / unit tests use this `process_edit_batch`
-                // function now). The production runtime path
-                // [`WorldData::set_voxels_batch`] is the hashing-dedup'd
-                // port of C# `EditingHandler.processChunks` and handles
-                // the AADF-zero-input requirement itself.
-                let voxel_ptr = v_cursor;
-                v_cursor += 32;
+                // Mixed — emit the R26 spatial voxel pointer for this
+                // block-in-chunk. `b` is already the flat block-in-chunk
+                // index (`bx + by*4 + bz*16`).
+                let block_pos_flat = b as u32;
+                let voxel_ptr = chunk_idx
+                    * crate::VOXEL_U32S_PER_CHUNK_BUDGETED
+                    + block_pos_flat * crate::VOXEL_U32S_PER_BLOCK;
                 batch.changed_voxels.push(voxel_ptr);
                 for i in 0..32 {
                     batch.changed_voxels.push(edit_data[block_base + i]);
@@ -340,14 +338,13 @@ pub fn process_edit_batch(
             }
         }
 
-        // Per `EditingHandler.cs:146-160`:
+        // Per `EditingHandler.cs:146-160`, with R26 spatial block pointer
+        // in place of the cursor.
         let new_chunk_value: u32;
         if all_blocks_same {
             new_chunk_value = reference_block;
         } else {
-            // Mixed chunk — claim 64 block slots, write `changedBlocks` payload.
-            let block_ptr = b_cursor;
-            b_cursor += 64;
+            let block_ptr = chunk_idx * crate::BLOCKS_PER_CHUNK;
             batch.changed_blocks.push(block_ptr);
             for b in 0..CELL_CHILDREN {
                 batch.changed_blocks.push(new_blocks[b]);
@@ -361,7 +358,7 @@ pub fn process_edit_batch(
         ]);
     }
 
-    (batch, v_cursor, b_cursor)
+    batch
 }
 
 /// Test-helper: build a 2048-u32 chunk-edit window where every voxel is full
@@ -387,94 +384,21 @@ pub fn build_chunk_edit_window_solid_type(ty: u16) -> Vec<u32> {
 ///       value (empty = 0, uniform full = packed `ty | flag`).
 ///     - `Mixed(voxel_ptr)` → copy the 32 u32s from `voxels_cpu[voxel_ptr..voxel_ptr+32]`.
 ///
-/// streaming-v2 Phase 3d (always-streaming reframing, 2026-05-21) — under the
-/// streaming preset the W2 invariant keeps `chunks_cpu` / `blocks_cpu` /
-/// `voxels_cpu` empty for unedited chunks; the GPU-generated terrain content
-/// for the touched slot lives in the [`WorldDataSnapshot`] resource
-/// (Option B per `03-write-path-design.md` § 4). When `snapshot` is
-/// `Some(...)`, the rebuild reads the chunk-state word via
-/// `chunk_at_spatial(chunk_idx_spatial)` and descends to blocks/voxels via
-/// the snapshot's flat-index readers (`blocks_flat` / `voxels_flat`),
-/// matching the producer's cursor-allocated `block_base` / `voxel_base`
-/// pointer addressing (NOT the spatial-chunk addressing that the
-/// `block_at_spatial` / `voxel_pair_at_spatial` helpers use — see
-/// `04-impl-3c-tail-C.md` § 4.2 + § 7 Decision 3).
-///
-/// When `snapshot` is `Some(...)` and the requested slot is unpopulated
-/// (= unresident, or readback hasn't fired yet) the function returns an
-/// all-zero window — equivalent to "treat as Empty terrain", which is the
-/// correct semantic for a not-yet-resident chunk.
+/// streaming-v2 Phase 3e (port-as-is from OLD `streaming-edit-w2`) — under
+/// streaming the CPU mirror may be empty / sparsely populated; defensive
+/// reads use `.get().copied().unwrap_or(0)` so an out-of-range chunk_idx
+/// returns an Empty (all-zero) window — matches the GPU's view of un-edited
+/// streaming chunks.
 pub fn build_chunk_edit_window_from_world(
     chunks_cpu: &[u32],
     blocks_cpu: &[u32],
     voxels_cpu: &[u32],
-    snapshot: Option<&crate::streaming::WorldDataSnapshot>,
     chunk_idx: usize,
-    chunk_idx_spatial: u32,
 ) -> Vec<u32> {
     let mut out = vec![0u32; 2048];
-
-    // streaming-v2 Phase 3d — snapshot-aware branch (Option B). When a
-    // snapshot is wired, route the pre-edit window decode through it; the
-    // CPU mirror stays empty under always-streaming.
-    if let Some(snap) = snapshot {
-        let chunk_raw = match snap.chunk_at_spatial(chunk_idx_spatial) {
-            Some(word) => word,
-            None => return out, // unpopulated slot → all-zero window.
-        };
-        let chunk_state = chunk_raw >> 30;
-        if chunk_state == 0 {
-            return out;
-        }
-        if chunk_state == 1 {
-            let ty = (chunk_raw & 0x7FFF) as u16;
-            let payload = ((ty & VOXEL_PAYLOAD_MASK) as u32) | (VOXEL_FULL_FLAG as u32);
-            let packed = payload | (payload << 16);
-            for v in out.iter_mut() {
-                *v = packed;
-            }
-            return out;
-        }
-        // Mixed chunk — walk 64 blocks via the snapshot's flat-index reader.
-        // The GPU producer's `apply_block_change` writes blocks at
-        // cursor-allocated `block_base` pointers stored in the chunk state's
-        // low 30 bits; descend through `blocks_flat(block_base + b)`.
-        let block_base = (chunk_raw & 0x3FFF_FFFF) as usize;
-        for b in 0..CELL_CHILDREN {
-            let block_raw = match snap.blocks_flat(block_base + b) {
-                Some(word) => word,
-                None => continue, // pointer past readback's capped allocation.
-            };
-            let block_state = block_raw >> 30;
-            let block_window_base = b * 32;
-
-            if block_state == 0 {
-                continue;
-            }
-            if block_state == 1 {
-                let ty = (block_raw & 0x7FFF) as u16;
-                let payload = ((ty & VOXEL_PAYLOAD_MASK) as u32) | (VOXEL_FULL_FLAG as u32);
-                let packed = payload | (payload << 16);
-                for i in 0..32 {
-                    out[block_window_base + i] = packed;
-                }
-                continue;
-            }
-            // Mixed block — copy 32 packed u32s from `voxels_shadow` at the
-            // voxel ptr (= `voxel_base` in the producer's cursor scheme).
-            let voxel_base = (block_raw & 0x3FFF_FFFF) as usize;
-            for i in 0..32 {
-                out[block_window_base + i] =
-                    snap.voxels_flat(voxel_base + i).unwrap_or(0);
-            }
-        }
-        return out;
-    }
-
-    // Non-snapshot (always-streaming default for tests that pass None +
-    // legacy / oracle / batch_oracle paths) — original flat-index decode
-    // against `chunks_cpu` / `blocks_cpu` / `voxels_cpu`. Behaviour is
-    // verbatim pre-3d when `chunk_idx < chunks_cpu.len()`.
+    // Under streaming the CPU mirror is empty / sparsely populated; treat
+    // an out-of-range chunk_idx as Empty (all-zero window). Matches the
+    // GPU's view of un-edited streaming chunks.
     let chunk_raw = chunks_cpu.get(chunk_idx).copied().unwrap_or(0);
     let chunk_state = chunk_raw >> 30;
 
@@ -492,10 +416,11 @@ pub fn build_chunk_edit_window_from_world(
         }
         return out;
     }
-    // Mixed chunk — walk 64 blocks.
+    // Mixed chunk — walk 64 blocks. Under streaming a block_base may point
+    // beyond the sparse CPU mirror's tail — treat OOB reads as Empty.
     let block_base = (chunk_raw & 0x3FFF_FFFF) as usize;
     for b in 0..CELL_CHILDREN {
-        let block_raw = blocks_cpu[block_base + b];
+        let block_raw = blocks_cpu.get(block_base + b).copied().unwrap_or(0);
         let block_state = block_raw >> 30;
         let block_window_base = b * 32;
 
@@ -516,7 +441,8 @@ pub fn build_chunk_edit_window_from_world(
         // Mixed block — copy 32 packed u32s from `voxels_cpu` at the voxel ptr.
         let voxel_base = (block_raw & 0x3FFF_FFFF) as usize;
         for i in 0..32 {
-            out[block_window_base + i] = voxels_cpu[voxel_base + i];
+            out[block_window_base + i] =
+                voxels_cpu.get(voxel_base + i).copied().unwrap_or(0);
         }
     }
 
@@ -834,7 +760,11 @@ mod tests {
             ([0u32, 0, 0], 0u32),
             ([1, 0, 0], 2048),
         ];
-        let (batch, v_cursor, b_cursor) = process_edit_batch(&edit_data, &edited, 64, 64);
+        // streaming-v2 Phase 3e — closure-resolver replaces the cursor pair.
+        // For this unit test the non-streaming pass-through formula
+        // `p[0] + p[1] * sx + p[2] * sx * sy` over a 2×1×1 world resolves to
+        // chunk_idx = p[0] (since sx=2, sy=1).
+        let batch = process_edit_batch(&edit_data, &edited, |p| Some(p[0] + p[1] * 2 + p[2] * 2));
         // 2 chunks edited.
         assert_eq!(batch.changed_chunks.len(), 2);
         // Chunk 0 is empty → chunk value is BLOCK_STATE_UNIFORM_EMPTY = 0.
@@ -850,16 +780,14 @@ mod tests {
         // `changed_voxels` should hold 1 edit = 33 u32s (the one mixed block's
         // voxel data).
         assert_eq!(batch.changed_voxels.len(), 33);
-        // The voxel pointer points into a fresh slot starting at the input
-        // voxel_cursor (64) → first 32 voxels go at offset 64.
-        assert_eq!(batch.changed_voxels[0], 64);
+        // R26 spatial voxel ptr — chunk_idx_spatial = 1, block_pos_flat = 0
+        // (block 0 of chunk 1 is the mixed one). voxel_ptr = 1 * 2048 + 0 * 32
+        // = 2048.
+        assert_eq!(batch.changed_voxels[0], 2048);
         // The first packed voxel-pair: voxel 0 (full type 5) in low half.
         assert_eq!(batch.changed_voxels[1] & 0xFFFF, full);
-        // The block pointer points into a fresh slot at b_cursor input (64).
+        // R26 spatial block ptr — chunk_idx_spatial * BLOCKS_PER_CHUNK = 1 * 64.
         assert_eq!(batch.changed_blocks[0], 64);
-        // Cursors advanced.
-        assert_eq!(v_cursor, 64 + 32);
-        assert_eq!(b_cursor, 64 + 64);
 
         // Avoid unused on `Aadf6`.
         let _ = Aadf6::ZERO;
@@ -870,7 +798,7 @@ mod tests {
     #[test]
     fn build_window_empty_chunk_is_zeros() {
         let chunks_cpu = vec![0u32]; // ChunkCell::Empty(Aadf6::ZERO).encode() == 0
-        let window = build_chunk_edit_window_from_world(&chunks_cpu, &[], &[], None, 0, 0);
+        let window = build_chunk_edit_window_from_world(&chunks_cpu, &[], &[], 0);
         assert_eq!(window.len(), 2048);
         assert!(window.iter().all(|&v| v == 0));
     }

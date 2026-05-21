@@ -54,8 +54,8 @@ pub enum GateKind {
     /// consumer per approved divergence § 6.1).
     StreamingWindow,
     /// streaming-v2 Phase 3c — `--streaming-mouse-pick` gate (second
-    /// Gate-trait consumer; mouse-pick + ray_traversal + WorldDataSnapshot
-    /// READ-path widening's load-bearing analytical assertion).
+    /// Gate-trait consumer; mouse-pick + `ray_traversal` over the streaming
+    /// CPU-mirror READ path's load-bearing analytical assertion).
     StreamingMousePick,
 }
 

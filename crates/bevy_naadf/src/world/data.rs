@@ -35,6 +35,7 @@
 
 use bevy::prelude::*;
 
+use crate::streaming::Residency;
 use crate::voxel::{VoxelType, VoxelTypeId, CELL_DIM};
 
 /// A single-voxel edit — the named replacement for the anonymous
@@ -322,42 +323,21 @@ impl WorldData {
     ///
     /// Cited line numbers in the inline comments trace to the C# source.
     ///
-    /// streaming-v2 Phase 3c (audit row 8 + § S7) — `residency` and `snapshot`
-    /// are `None` under non-streaming presets and the routine behaves
-    /// bit-identically to the C# port. Under streaming (`residency.is_some()`
-    /// AND `r.is_streaming()`), the routine consults `WorldDataSnapshot` per
-    /// Option B (`03-write-path-design.md` § 4.4): the 4 streaming-hostile
-    /// touch points (audit § A items 1-4 / § S6 / § S7) widen to:
-    /// - **#1 size_v bounds**: kept C#-faithful at 3c; the residency window
-    ///   IS the full WORLD_SIZE_IN_CHUNKS world (16×2×16 segments × 16
-    ///   chunks/segment per axis = 256×32×256 chunks, identical to the
-    ///   non-streaming dense path's extent), so the `size_v` bound is correct
-    ///   under both modes.
-    /// - **#2 `Vec3::splat(0.1)` inset**: same rationale — 0.1-voxel inset
-    ///   is a numerical-stability bias, not a residency bound. Audit § S6
-    ///   flagged this as "streaming-hostile" but at 3c the residency window
-    ///   IS the world extent, so the bound stays correct.
-    /// - **#3 per-step bounds check**: kept C#-faithful; same rationale.
-    /// - **#4 `chunks_cpu.len()` guard** (audit § S7): on streaming with a
-    ///   populated snapshot, consult `snapshot.chunk_at_spatial(...)` (Option B
-    ///   `WorldDataSnapshot::read_chunk`) at the spatial slot+chunk address;
-    ///   `None` from the snapshot returns None (= "ray misses unresident
-    ///   region"). On streaming with empty snapshot (3c initial state — the
-    ///   readback population path is deferred to 3d), every spatial read
-    ///   returns None → the function returns None — the **analytical signal
-    ///   the streaming_mouse_pick gate's pre-fix assertion catches**.
+    /// streaming-v2 Phase 3e (port-as-is from OLD `streaming-edit-w2`
+    /// `03-design.md` § 4.4) — the chunk-index lookup routes through the
+    /// `streaming_chunk_index` page-table when `residency` is present + the
+    /// window is wider than `1`; non-streaming presets pass `residency` as
+    /// `None` and use the flat pass-through formula. The CPU mirror
+    /// (`chunks_cpu` / `blocks_cpu` / `voxels_cpu`) is the read source under
+    /// both modes — under streaming it is the lazily-grown, slot-major
+    /// spatial-addressed buffer the WRITE path populates (no snapshot
+    /// resource, no per-admission readback).
     pub fn ray_traversal(
         &self,
         ray_origin: Vec3,
         ray_dir: Vec3,
-        residency: Option<&crate::streaming::Residency>,
-        snapshot: Option<&crate::streaming::WorldDataSnapshot>,
+        residency: Option<&Residency>,
     ) -> Option<RayHit> {
-        // streaming-v2 Phase 3c — at 3c the streaming branch consults the
-        // snapshot for the chunk-state read; the non-streaming branch reads
-        // from `chunks_cpu` as before.
-        let is_streaming = crate::streaming::is_streaming(residency);
-
         // size_in_voxels = size_in_chunks * 16. CELL_DIM = 4, so 16 voxels/chunk axis.
         let size_v = (self.size_in_chunks * (CELL_DIM as u32 * CELL_DIM as u32)).as_vec3();
         if size_v.x == 0.0 || size_v.y == 0.0 || size_v.z == 0.0 {
@@ -426,51 +406,37 @@ impl WorldData {
                 cur_cell.z.rem_euclid(16),
             );
             let chunk_pos = IVec3::new(cur_cell.x / 16, cur_cell.y / 16, cur_cell.z / 16);
-            // streaming-v2 Phase 3c touchpoint #4 (audit § S7 / § A.4) — under
-            // streaming, consult `WorldDataSnapshot::chunk_at_spatial` at the
-            // R26 spatial chunk_idx instead of the flat `chunks_cpu` index.
-            // The snapshot reader returns `None` for unpopulated slots (= 3c
-            // initial state where the per-admission readback hasn't fired
-            // yet; populating it is 3d's job per the design doc § 4.2). At
-            // 3c every streaming read returns `None`, matching the OLD
-            // branch's pre-Phase-2 state on which the streaming-mouse-pick
-            // gate's analytical assertion (`ray_traversal -> None`) is the
-            // load-bearing pre-fix signal.
-            let mut cur_node: u32 = if is_streaming {
-                if let (Some(_residency), Some(snap)) = (residency, snapshot) {
-                    // Compute the R26 spatial chunk_idx via streaming_chunk_index.
-                    // At 3c we use the flat formula as a proxy (the snapshot's
-                    // chunk_at_spatial gates on `slot_populated`; unpopulated
-                    // slots return None regardless of addressing math). 3d's
-                    // population path will switch to the canonical
-                    // `streaming_chunk_index(...)` SSoT once the snapshot
-                    // carries populated content addressable by spatial idx.
-                    let spatial_idx = (chunk_pos.x as u32)
-                        + (chunk_pos.y as u32) * self.size_in_chunks.x
-                        + (chunk_pos.z as u32)
-                            * self.size_in_chunks.x
-                            * self.size_in_chunks.y;
-                    match snap.chunk_at_spatial(spatial_idx) {
-                        Some(word) => word,
-                        None => return None,
+            // streaming-v2 Phase 3e (port-as-is, OLD `streaming-edit-w2`
+            // `03-design.md` § 4.4) — R26 spatial chunk_idx derivation.
+            // Under streaming, route through the page-table; under
+            // non-streaming, use the flat pass-through formula (which is
+            // what the legacy mirror is indexed by).
+            let chunk_pos_u32 = [chunk_pos.x as u32, chunk_pos.y as u32, chunk_pos.z as u32];
+            let streaming_window = residency
+                .filter(|r| r.window.capacity() > 1)
+                .map(|r| &r.window);
+            let chunk_idx: usize = match streaming_window {
+                Some(window) => {
+                    match crate::streaming::chunk_index::streaming_chunk_index(
+                        chunk_pos_u32,
+                        window,
+                        self.size_in_chunks,
+                    ) {
+                        Some(idx) if idx != crate::streaming::chunk_index::EMPTY_SLOT_IDX => {
+                            idx as usize
+                        }
+                        _ => return None,
                     }
-                } else {
-                    // Streaming preset detected but no snapshot resource —
-                    // misconfiguration (should be impossible under
-                    // `install_procedural_streaming_world`). Return None to
-                    // surface the bug rather than reading stale chunks_cpu.
-                    return None;
                 }
-            } else {
-                let chunk_idx = (chunk_pos.x
+                None => (chunk_pos.x
                     + chunk_pos.y * self.size_in_chunks.x as i32
                     + chunk_pos.z * self.size_in_chunks.x as i32 * self.size_in_chunks.y as i32)
-                    as usize;
-                if chunk_idx >= self.chunks_cpu.len() {
-                    return None;
-                }
-                self.chunks_cpu[chunk_idx]
+                    as usize,
             };
+            if chunk_idx >= self.chunks_cpu.len() {
+                return None;
+            }
+            let mut cur_node: u32 = self.chunks_cpu[chunk_idx];
 
             // C# WorldData.cs:433 — bounds-in-direction at the chunk layer.
             let mut bounds_in_dir = IVec3::new(
@@ -491,26 +457,16 @@ impl WorldData {
                     + (block_pos_in_chunk.x
                         + block_pos_in_chunk.y * 4
                         + block_pos_in_chunk.z * 16) as usize;
-                // streaming-v2 Phase 3c-tail-C — under streaming, the W2
-                // invariant keeps `WorldData::blocks_cpu` empty; the per-
-                // admission readback populates `WorldDataSnapshot::
-                // blocks_shadow` with the same flat layout the GPU producer
-                // writes to. `block_base` is the cursor-allocated pointer
-                // stored in the chunk's state word, valid against the same
-                // flat layout the producer + readback share. Use
-                // `blocks_flat` under streaming; fall through to
-                // `blocks_cpu` on non-streaming.
-                cur_node = if is_streaming {
-                    match snapshot.and_then(|s| s.blocks_flat(block_idx)) {
-                        Some(b) => b,
-                        None => return None,
-                    }
-                } else {
-                    if block_idx >= self.blocks_cpu.len() {
-                        return None;
-                    }
-                    self.blocks_cpu[block_idx]
-                };
+                // streaming-v2 Phase 3e (port-as-is, OLD `streaming-edit-w2`
+                // `03-design.md` § 4.4) — `block_base` is extracted from
+                // `cur_node & 0x3FFF_FFFF` as the R26 spatial block base
+                // (the WRITE path stored it spatially). The CPU mirror
+                // `blocks_cpu` is the lazily-grown spatial-addressed buffer;
+                // read it directly under both streaming + non-streaming.
+                if block_idx >= self.blocks_cpu.len() {
+                    return None;
+                }
+                cur_node = self.blocks_cpu[block_idx];
                 let voxel_pos_in_block = IVec3::new(
                     cur_cell.x.rem_euclid(4),
                     cur_cell.y.rem_euclid(4),
@@ -532,20 +488,13 @@ impl WorldData {
                             + voxel_pos_in_block.y * 4
                             + voxel_pos_in_block.z * 16) as usize;
                     let pair_idx = voxel_index / 2;
-                    // streaming-v2 Phase 3c-tail-C — same shape as block
-                    // descent: route through snapshot's voxels_flat under
-                    // streaming (where voxels_cpu is empty per W2).
-                    let cur_voxel_pair = if is_streaming {
-                        match snapshot.and_then(|s| s.voxels_flat(pair_idx)) {
-                            Some(v) => v,
-                            None => return None,
-                        }
-                    } else {
-                        if pair_idx >= self.voxels_cpu.len() {
-                            return None;
-                        }
-                        self.voxels_cpu[pair_idx]
-                    };
+                    // streaming-v2 Phase 3e (port-as-is) — `voxel_base_pair`
+                    // is the R26 spatial voxel base; read `voxels_cpu`
+                    // directly (the lazily-grown spatial-addressed buffer).
+                    if pair_idx >= self.voxels_cpu.len() {
+                        return None;
+                    }
+                    let cur_voxel_pair = self.voxels_cpu[pair_idx];
                     let half = (cur_voxel_pair >> (16 * (voxel_index & 0x1))) & 0xFFFF;
                     // C# WorldData.cs:449-452 — bit 15 of the half-word = full flag.
                     if (half & 0x8000) != 0 {
@@ -612,24 +561,11 @@ impl WorldData {
     /// full voxels. Companion to `ray_traversal` — the brushes use this in the
     /// per-voxel non-empty check (`Paint.cs:75`).
     ///
-    /// streaming-v2 Phase 3c — `residency` and `snapshot` thread through
-    /// for the symmetric READ-side widening (audit § S7 same root cause as
-    /// `ray_traversal`'s touchpoint 4). Under streaming, the chunk word is
-    /// read from `snapshot.chunk_at_spatial(...)` instead of `chunks_cpu`;
-    /// unpopulated-slot reads return None. The block and voxel descents
-    /// continue to consult `blocks_cpu` / `voxels_cpu` at the C#-faithful
-    /// addresses — at 3c the snapshot's `blocks_shadow` / `voxels_shadow`
-    /// are empty (the readback path is 3d's job), so a non-trivially-typed
-    /// chunk read on streaming returns the right shape but the descent
-    /// would fail at the block layer. Pre-3d state: this method returns
-    /// None on every streaming read whose chunk would be Mixed (the bulk
-    /// of terrain reads).
-    pub fn get_voxel_type(
-        &self,
-        pos: IVec3,
-        residency: Option<&crate::streaming::Residency>,
-        snapshot: Option<&crate::streaming::WorldDataSnapshot>,
-    ) -> Option<VoxelTypeId> {
+    /// streaming-v2 Phase 3e (port-as-is from OLD `streaming-edit-w2`) — the
+    /// CPU mirror `chunks_cpu` / `blocks_cpu` / `voxels_cpu` is the read
+    /// source; the WRITE path keeps it consistent at spatial offsets under
+    /// streaming. No snapshot resource.
+    pub fn get_voxel_type(&self, pos: IVec3) -> Option<VoxelTypeId> {
         if pos.x < 0 || pos.y < 0 || pos.z < 0 {
             return None;
         }
@@ -637,29 +573,15 @@ impl WorldData {
         if pos.x >= size_v.x as i32 || pos.y >= size_v.y as i32 || pos.z >= size_v.z as i32 {
             return None;
         }
-        let is_streaming = crate::streaming::is_streaming(residency);
         let chunk_pos = IVec3::new(pos.x / 16, pos.y / 16, pos.z / 16);
-        let chunk_raw: u32 = if is_streaming {
-            let Some(snap) = snapshot else {
-                return None;
-            };
-            let spatial_idx = (chunk_pos.x as u32)
-                + (chunk_pos.y as u32) * self.size_in_chunks.x
-                + (chunk_pos.z as u32) * self.size_in_chunks.x * self.size_in_chunks.y;
-            match snap.chunk_at_spatial(spatial_idx) {
-                Some(word) => word,
-                None => return None,
-            }
-        } else {
-            let chunk_idx = (chunk_pos.x
-                + chunk_pos.y * self.size_in_chunks.x as i32
-                + chunk_pos.z * self.size_in_chunks.x as i32 * self.size_in_chunks.y as i32)
-                as usize;
-            if chunk_idx >= self.chunks_cpu.len() {
-                return None;
-            }
-            self.chunks_cpu[chunk_idx]
-        };
+        let chunk_idx = (chunk_pos.x
+            + chunk_pos.y * self.size_in_chunks.x as i32
+            + chunk_pos.z * self.size_in_chunks.x as i32 * self.size_in_chunks.y as i32)
+            as usize;
+        if chunk_idx >= self.chunks_cpu.len() {
+            return None;
+        }
+        let chunk_raw = self.chunks_cpu[chunk_idx];
         let chunk_state = chunk_raw >> 30;
         if chunk_state == 0 {
             return Some(VoxelTypeId::EMPTY);
@@ -744,11 +666,7 @@ impl WorldData {
     /// recompute + synthetic chunk uploads — the pre-`02c` behaviour), see
     /// [`Self::set_voxels_batch_oracle`]. The `--edit-mode` e2e gate continues
     /// to call [`Self::set_voxel`] which preserves the oracle semantics.
-    pub fn set_voxels_batch(
-        &mut self,
-        edits: &[VoxelEdit],
-        snapshot: Option<&crate::streaming::WorldDataSnapshot>,
-    ) {
+    pub fn set_voxels_batch(&mut self, edits: &[VoxelEdit], residency: Option<&Residency>) {
         if edits.is_empty() {
             return;
         }
@@ -760,27 +678,17 @@ impl WorldData {
             return;
         }
 
-        // streaming-v2 Phase 3d (always-streaming WRITE-path, Option B per
-        // `03-write-path-design.md` § 4) — under always-streaming the
-        // `chunks_cpu` mirror is empty at install. Lazy-grow it to the
-        // full chunk extent when an edit lands so Stage C's
-        // `chunks_cpu[chunk_idx] = new_state` write succeeds + the
-        // `if chunk_idx >= self.chunks_cpu.len()` gate below doesn't drop
-        // every edit. Non-streaming presets pre-allocate at install
-        // (`voxel/grid.rs::install_*`) so this is a no-op there.
-        if snapshot.is_some() {
-            let total_chunks = (self.size_in_chunks.x
-                * self.size_in_chunks.y
-                * self.size_in_chunks.z) as usize;
-            if self.chunks_cpu.len() < total_chunks {
-                self.chunks_cpu.resize(total_chunks, 0);
-            }
-        }
-
         // Group by chunk_pos. Practical brush radii (≤16) touch ~125 chunks; a
         // sphere r=400 worst-case touches ~16k chunks (still HashMap-fine).
         // Insertion order within each chunk preserves caller's last-write-wins
         // semantics — important for tests that mutate the same voxel twice.
+        //
+        // streaming-v2 Phase 3e (port-as-is, OLD `streaming-edit-w2`
+        // `03-design.md` § 2.5): under streaming skip the voxel-extent
+        // bounds check (`size_in_chunks` describes the WINDOW, not the
+        // world; streaming edits beyond the window page-fault to `None`
+        // downstream via `streaming_chunk_index`).
+        let is_streaming = residency.is_some_and(|r| r.window.capacity() > 1);
         let mut by_chunk: std::collections::HashMap<[u32; 3], Vec<([u32; 3], u16)>> =
             std::collections::HashMap::new();
         for &VoxelEdit { pos, ty } in edits {
@@ -788,7 +696,7 @@ impl WorldData {
                 continue;
             }
             let p = [pos.x as u32, pos.y as u32, pos.z as u32];
-            if p[0] >= sx_v || p[1] >= sy_v || p[2] >= sz_v {
+            if !is_streaming && (p[0] >= sx_v || p[1] >= sy_v || p[2] >= sz_v) {
                 continue;
             }
             let chunk = [
@@ -817,41 +725,50 @@ impl WorldData {
         let mut edit_data: Vec<u32> = vec![0; chunk_count * 2048];
         let mut edited_chunks: Vec<([u32; 3], u32)> = Vec::with_capacity(chunk_count);
         // Snapshot (chunk_idx, old_state) for the AddChangedChunk gate
-        // (`WorldData.cs:392-393`). Under streaming `old_state` is read from
-        // the `WorldDataSnapshot` (the source of truth for the GPU-resident
-        // terrain content); otherwise from `chunks_cpu`.
+        // (`WorldData.cs:392-393`).
         let mut old_states: Vec<(usize, u32)> = Vec::with_capacity(chunk_count);
 
         struct ChunkTask {
             chunk_idx: usize,
-            chunk_idx_spatial: u32,
             edit_offset: u32,
             per_chunk_edits: Vec<([u32; 3], u16)>,
         }
         let mut tasks: Vec<ChunkTask> = Vec::with_capacity(chunk_count);
+        // streaming-v2 Phase 3e (port-as-is) — the legacy bounds check was
+        // against `chunks_cpu.len()`. Under streaming the CPU mirror is
+        // empty / sparsely populated, so the legacy check would silently
+        // drop every edit. Under streaming the `chunk_idx_flat` is
+        // meaningless (the brush coord can sit at arbitrary world coords);
+        // the spatial-pointer derivation below catches out-of-window edits
+        // via `streaming_chunk_index`'s `None` return.
         for (i, (chunk_pos, per_chunk_edits)) in by_chunk.into_iter().enumerate() {
-            let chunk_idx = (chunk_pos[0]
-                + chunk_pos[1] * self.size_in_chunks.x
-                + chunk_pos[2] * self.size_in_chunks.x * self.size_in_chunks.y)
-                as usize;
-            if chunk_idx >= self.chunks_cpu.len() {
+            // Non-streaming validation: chunk_pos must be inside the world.
+            // Streaming presets skip this (the world is effectively
+            // infinite from the brush's POV).
+            if !is_streaming
+                && (chunk_pos[0] >= self.size_in_chunks.x
+                    || chunk_pos[1] >= self.size_in_chunks.y
+                    || chunk_pos[2] >= self.size_in_chunks.z)
+            {
                 continue;
             }
-            let chunk_idx_spatial = chunk_idx as u32;
+            // Flat-coord chunk_idx — used only for non-streaming CPU mirror
+            // reads/writes. Under streaming this value is meaningless and
+            // the inner loop ignores it.
+            let chunk_idx = if is_streaming {
+                0usize
+            } else {
+                (chunk_pos[0]
+                    + chunk_pos[1] * self.size_in_chunks.x
+                    + chunk_pos[2] * self.size_in_chunks.x * self.size_in_chunks.y)
+                    as usize
+            };
             let edit_offset = (i * 2048) as u32;
             edited_chunks.push((chunk_pos, edit_offset));
-            // Under streaming pull old_state from the snapshot; otherwise
-            // from the CPU mirror. `None` (= unpopulated snapshot slot) →
-            // treat as Empty (= 0), matching the all-zero pre-edit window
-            // `build_chunk_edit_window_from_world` returns for that slot.
-            let old_state = match snapshot {
-                Some(snap) => snap.chunk_at_spatial(chunk_idx_spatial).unwrap_or(0),
-                None => self.chunks_cpu[chunk_idx],
-            };
-            old_states.push((chunk_idx, old_state));
+            let old_chunk_state = self.chunks_cpu.get(chunk_idx).copied().unwrap_or(0);
+            old_states.push((chunk_idx, old_chunk_state));
             tasks.push(ChunkTask {
                 chunk_idx,
-                chunk_idx_spatial,
                 edit_offset,
                 per_chunk_edits,
             });
@@ -871,7 +788,6 @@ impl WorldData {
         let chunks_cpu_ro: &[u32] = &self.chunks_cpu;
         let blocks_cpu_ro: &[u32] = &self.blocks_cpu;
         let voxels_cpu_ro: &[u32] = &self.voxels_cpu;
-        let snapshot_ref = snapshot;
         let results: Vec<(u32, Vec<u32>)> = if tasks.len() >= PARALLEL_THRESHOLD
             && bevy::tasks::ComputeTaskPool::try_get().is_some()
         {
@@ -884,9 +800,7 @@ impl WorldData {
                                 chunks_cpu_ro,
                                 blocks_cpu_ro,
                                 voxels_cpu_ro,
-                                snapshot_ref,
                                 t.chunk_idx,
-                                t.chunk_idx_spatial,
                             );
                         for (voxel_in_chunk, ty) in &t.per_chunk_edits {
                             crate::aadf::edit::set_voxel_in_window(
@@ -908,9 +822,7 @@ impl WorldData {
                             chunks_cpu_ro,
                             blocks_cpu_ro,
                             voxels_cpu_ro,
-                            snapshot_ref,
                             t.chunk_idx,
-                            t.chunk_idx_spatial,
                         );
                     for (voxel_in_chunk, ty) in &t.per_chunk_edits {
                         crate::aadf::edit::set_voxel_in_window(
@@ -943,34 +855,70 @@ impl WorldData {
         // content survived the edit (no voxel positions inside it were
         // touched), Stage A bumps its `use_count` and Stage B decrements
         // it — net zero, no spurious free.
+        //
+        // streaming-v2 Phase 3e (port-as-is, OLD `streaming-edit-w2`
+        // `03-design.md` § 2.5): R26 spatial-pointer derivation. Resolve
+        // each edited chunk's R26 spatial chunk index via the streaming
+        // page-table (streaming preset) OR the flat pass-through formula
+        // (non-streaming). Streaming page-faults silently drop the edit.
+        let size_in_chunks = self.size_in_chunks;
+        let streaming = residency.filter(|r| r.window.capacity() > 1);
         let mut batch = crate::aadf::edit::EditBatch::default();
-        for (idx, &(chunk_pos, edit_offset)) in edited_chunks.iter().enumerate() {
+        for &(chunk_pos, edit_offset) in &edited_chunks {
             let cx = chunk_pos[0];
             let cy = chunk_pos[1];
             let cz = chunk_pos[2];
-            let chunk_idx = (cx
-                + cy * self.size_in_chunks.x
-                + cz * self.size_in_chunks.x * self.size_in_chunks.y)
-                as usize;
+            // Flat-coord chunk_idx — meaningful only on non-streaming
+            // presets where it indexes the world-extent `chunks_cpu`.
+            // Under streaming the world is effectively infinite; we set
+            // this to a dummy value and the CPU mirror write at the end
+            // of the loop is bounds-checked-no-op'd against this index.
+            let chunk_idx_flat = if streaming.is_some() {
+                usize::MAX
+            } else {
+                (cx
+                    + cy * self.size_in_chunks.x
+                    + cz * self.size_in_chunks.x * self.size_in_chunks.y)
+                    as usize
+            };
+
+            // R26 spatial chunk index — streaming routes through the
+            // page-table; non-streaming uses the flat pass-through formula
+            // (which equals chunk_idx_flat).
+            let chunk_idx_spatial: u32 = match streaming {
+                Some(r) => match crate::streaming::chunk_index::streaming_chunk_index(
+                    chunk_pos,
+                    &r.window,
+                    size_in_chunks,
+                ) {
+                    Some(idx) if idx != crate::streaming::chunk_index::EMPTY_SLOT_IDX => idx,
+                    _ => {
+                        // Page-fault — drop the edit. Mirrors the GPU
+                        // `apply_chunk_change` `EMPTY_SLOT` skip.
+                        continue;
+                    }
+                },
+                None => chunk_idx_flat as u32,
+            };
+
             let edit_base = edit_offset as usize;
-            // streaming-v2 Phase 3d — `old_states[idx].1` was captured under
-            // snapshot-awareness above (snapshot under streaming, chunks_cpu
-            // otherwise). Stage B's "free OLD voxel slots" needs the old
-            // block_ptr, but under streaming the pointer references the
-            // GPU's allocations in `blocks` — not a valid `blocks_cpu`
-            // offset — so we suppress Stage B (= no CPU-side freelist
-            // bookkeeping) when the snapshot path is active. The leaked
-            // GPU-side slots are the same simplified-port behaviour
-            // (`02c` Divergence #4 / Risk #6) accepted for non-streaming.
-            let old_chunk_state = old_states[idx].1;
+            let old_chunk_state = self.chunks_cpu.get(chunk_idx_flat).copied().unwrap_or(0);
             let old_chunk_was_mixed = (old_chunk_state >> 30) == 2;
-            let old_block_ptr = if old_chunk_was_mixed && snapshot.is_none() {
+            // Under R26 the "old_block_ptr" extracted from `old_chunk_state`
+            // is a spatial pointer too (last-fix wrote it spatially).
+            let old_block_ptr = if old_chunk_was_mixed {
                 Some((old_chunk_state & 0x3FFF_FFFF) as usize)
             } else {
                 None
             };
 
-            // Stage A — build new_blocks via hash dedup on mixed blocks.
+            // Stage A — build new_blocks. Mixed blocks emit R26 spatial
+            // voxel ptrs. On streaming the BlockHashingHandler dedup is
+            // bypassed entirely (per design § 2.3 — two chunks with
+            // byte-identical content MUST live at distinct spatial
+            // addresses; dedup is structurally impossible). On non-
+            // streaming the handler is consulted as a refcount tracker
+            // for the legacy delete_block path.
             let mut new_blocks = [0u32; crate::voxel::CELL_CHILDREN];
             let mut all_blocks_same = true;
             let mut reference_block: u32 = 0;
@@ -995,31 +943,47 @@ impl WorldData {
                     let state = if first_type == 0 { 0u32 } else { 1u32 };
                     new_blocks[b] = (first_type as u32) | (state << 30);
                 } else {
-                    // Mixed — pass the verbatim voxel data through hash dedup.
-                    // The AADF bits of empty voxels are preserved here (no
-                    // CPU-side zeroing); the GPU `apply_voxel_change` shader
-                    // resets them locally before its additive AADF recompute,
-                    // so its output is idempotent independent of input AADF
-                    // state. This means the seed pass at construction time
-                    // (which registered hashes computed over construction-
-                    // time AADFs) and this edit pass produce matching hashes
-                    // for unchanged blocks → `add_block` returns `is_new=false`
-                    // and we skip the upload.
+                    // Mixed block — derive the R26 spatial voxel pointer.
+                    // `b` is already the flat block-in-chunk index
+                    // (`bx + by*4 + bz*16`).
+                    let block_pos_flat = b as u32;
+                    let voxel_ptr_spatial = chunk_idx_spatial
+                        * crate::VOXEL_U32S_PER_CHUNK_BUDGETED
+                        + block_pos_flat * crate::VOXEL_U32S_PER_BLOCK;
                     let mut payload = [0u32; 32];
                     for i in 0..32 {
                         payload[i] = edit_data[block_base + i];
                     }
-                    let hash = self.block_hashing.compute_hash(&payload);
-                    let (voxel_ptr, is_new) = self
-                        .block_hashing
-                        .add_block(hash, &payload, &mut self.voxels_cpu);
+                    let (final_voxel_ptr, is_new) = if streaming.is_some() {
+                        // Streaming branch — direct CPU mirror write at the
+                        // spatial pointer; no dedup.
+                        let needed = voxel_ptr_spatial as usize + 32;
+                        if self.voxels_cpu.len() < needed {
+                            self.voxels_cpu.resize(needed, 0);
+                        }
+                        self.voxels_cpu[voxel_ptr_spatial as usize..needed]
+                            .copy_from_slice(&payload);
+                        (voxel_ptr_spatial, true)
+                    } else {
+                        // Non-streaming branch — dedup via BlockHashingHandler
+                        // (the spatial pointer IS the canonical address;
+                        // dedup hits return prior pointer for the legacy
+                        // refcount-based delete_block path).
+                        let hash = self.block_hashing.compute_hash(&payload);
+                        self.block_hashing.add_block(
+                            hash,
+                            &payload,
+                            &mut self.voxels_cpu,
+                            voxel_ptr_spatial,
+                        )
+                    };
                     if is_new {
-                        batch.changed_voxels.push(voxel_ptr);
+                        batch.changed_voxels.push(final_voxel_ptr);
                         for &v in &payload {
                             batch.changed_voxels.push(v);
                         }
                     }
-                    new_blocks[b] = voxel_ptr | (2u32 << 30); // Mixed
+                    new_blocks[b] = final_voxel_ptr | (2u32 << 30); // Mixed
                 }
                 if b == 0 {
                     reference_block = new_blocks[0];
@@ -1030,59 +994,45 @@ impl WorldData {
             }
 
             // Stage B — free OLD voxel slots (C# processChunks:127-144).
-            // Walk the OLD chunk's blocks, decrement refcount for each old
-            // mixed block. If any drop to 0 they get queued for reuse.
-            if let Some(old_bptr) = old_block_ptr {
-                for b in 0..crate::voxel::CELL_CHILDREN {
-                    let bi = old_bptr + b;
-                    if bi >= self.blocks_cpu.len() {
-                        break;
+            // Only meaningful on non-streaming (streaming never registers
+            // in the hashmap, so `delete_block` is a no-op there).
+            if streaming.is_none() {
+                if let Some(old_bptr) = old_block_ptr {
+                    for b in 0..crate::voxel::CELL_CHILDREN {
+                        let bi = old_bptr + b;
+                        if bi >= self.blocks_cpu.len() {
+                            break;
+                        }
+                        let old_block = self.blocks_cpu[bi];
+                        if (old_block >> 30) != 2 {
+                            continue;
+                        }
+                        let old_voxel_ptr = old_block & 0x3FFF_FFFF;
+                        let vbase = old_voxel_ptr as usize;
+                        if vbase + crate::aadf::block_hash::BLOCK_VOXEL_PAIRS
+                            > self.voxels_cpu.len()
+                        {
+                            continue;
+                        }
+                        let mut buf = [0u32; crate::aadf::block_hash::BLOCK_VOXEL_PAIRS];
+                        buf.copy_from_slice(
+                            &self.voxels_cpu
+                                [vbase..vbase + crate::aadf::block_hash::BLOCK_VOXEL_PAIRS],
+                        );
+                        let hash = self.block_hashing.compute_hash(&buf);
+                        let _freed = self.block_hashing.delete_block(hash, old_voxel_ptr);
                     }
-                    let old_block = self.blocks_cpu[bi];
-                    if (old_block >> 30) != 2 {
-                        continue;
-                    }
-                    let old_voxel_ptr = old_block & 0x3FFF_FFFF;
-                    let vbase = old_voxel_ptr as usize;
-                    if vbase + crate::aadf::block_hash::BLOCK_VOXEL_PAIRS
-                        > self.voxels_cpu.len()
-                    {
-                        continue;
-                    }
-                    let mut buf = [0u32; crate::aadf::block_hash::BLOCK_VOXEL_PAIRS];
-                    buf.copy_from_slice(
-                        &self.voxels_cpu
-                            [vbase..vbase + crate::aadf::block_hash::BLOCK_VOXEL_PAIRS],
-                    );
-                    let hash = self.block_hashing.compute_hash(&buf);
-                    let _freed = self.block_hashing.delete_block(hash, old_voxel_ptr);
                 }
             }
 
-            // Stage C — write new blocks to blocks_cpu, allocate/reuse the
-            // chunk's block pointer. C# `SetBlocks:332-342` reuses the
-            // existing block slot when the chunk was already Mixed;
-            // matching that here avoids a fresh 64-block allocation per
-            // edit on an already-mixed chunk (and the corresponding
-            // block-slot leak the simplified port had).
+            // Stage C — derive the R26 spatial block pointer and emit the
+            // 65-u32 changed_blocks record. Under R26 the block pointer
+            // is purely a function of `chunk_idx_spatial`.
             let new_chunk_value: u32;
             if all_blocks_same {
                 new_chunk_value = reference_block;
-                // Note: when the chunk transitions Mixed → Empty/UniformFull,
-                // the old 64-block slot is leaked here (no block-slot free
-                // list yet — a future port adds `freeBlockSlots` matching
-                // `WorldData.cs:39`). Voxel slots were already freed in
-                // Stage B above.
             } else {
-                let block_ptr = if let Some(old_bptr) = old_block_ptr {
-                    // Reuse — write the new 64 blocks at the same offset.
-                    old_bptr as u32
-                } else {
-                    // Allocate fresh — extend blocks_cpu by 64.
-                    let p = self.blocks_cpu.len() as u32;
-                    self.blocks_cpu.resize(self.blocks_cpu.len() + 64, 0);
-                    p
-                };
+                let block_ptr = chunk_idx_spatial * crate::BLOCKS_PER_CHUNK;
                 // Always emit the 65-u32 changed_blocks record so the GPU
                 // apply_block_change dispatch updates the block layer
                 // (and recomputes BLOCK-layer AADFs on empty blocks).
@@ -1090,15 +1040,14 @@ impl WorldData {
                 for b in 0..crate::voxel::CELL_CHILDREN {
                     batch.changed_blocks.push(new_blocks[b]);
                 }
-                let block_ptr_usize = block_ptr as usize;
-                let target_len = block_ptr_usize + 64;
+                let target_len = block_ptr as usize + 64;
                 if self.blocks_cpu.len() < target_len {
                     self.blocks_cpu.resize(target_len, 0);
                 }
-                // Mirror the GPU `apply_block_change` AADF computation on the
-                // CPU mirror so `blocks_cpu` stays consistent with what the
-                // renderer reads from `world_gpu.blocks`. Empty blocks get
-                // their 2-bit AADFs recomputed; non-empty pass through.
+                // Mirror the GPU `apply_block_change` AADF computation on
+                // the CPU mirror so `blocks_cpu` stays consistent with what
+                // the renderer reads from `world_gpu.blocks`. Empty blocks
+                // get their 2-bit AADFs recomputed; non-empty pass through.
                 let mut raw = [0u32; 64];
                 raw[..64].copy_from_slice(&new_blocks);
                 crate::aadf::edit::apply_block_edit_cpu(
@@ -1113,7 +1062,13 @@ impl WorldData {
                 crate::aadf::edit::pack_chunk_pos(chunk_pos),
                 new_chunk_value,
             ]);
-            self.chunks_cpu[chunk_idx] = new_chunk_value;
+            // CPU mirror chunks_cpu — under streaming the mirror is
+            // typically empty and this write is bounds-checked-no-op;
+            // under non-streaming it updates the flat layout the legacy
+            // `.vox` install path relies on.
+            if chunk_idx_flat < self.chunks_cpu.len() {
+                self.chunks_cpu[chunk_idx_flat] = new_chunk_value;
+            }
         }
         // NOTE (`02e-perframe-cpu-investigation.md`, 2026-05-16): do NOT set
         // `self.dirty = true` here. The W2 delta chain (above — `pending_edits`
@@ -1135,7 +1090,13 @@ impl WorldData {
         let sx_c = self.size_in_chunks.x as usize;
         let sy_c = self.size_in_chunks.y as usize;
         for (ci, old_state) in &old_states {
-            let new_state = self.chunks_cpu[*ci];
+            // streaming-v2 Phase 3e (port-as-is) — under streaming the CPU
+            // mirror at flat-coord `ci` may be empty / never written; treat
+            // OOB / un-written as Empty (state 0). Edited-groups enqueue is
+            // content-boundary driven so this still produces the right
+            // semantics: streaming places fire `apply_group_change` on
+            // first-place (old=Empty, new=non-Empty boundary flip).
+            let new_state = self.chunks_cpu.get(*ci).copied().unwrap_or(0);
             let old_has_content = (old_state >> 30) != 0;
             let new_has_content = (new_state >> 30) != 0;
             if old_has_content != new_has_content || !new_has_content {
@@ -1177,7 +1138,7 @@ impl WorldData {
     pub fn set_chunks_uniform_batch(
         &mut self,
         chunks: &[ChunkUniformEdit],
-        snapshot: Option<&crate::streaming::WorldDataSnapshot>,
+        residency: Option<&Residency>,
     ) {
         if chunks.is_empty() {
             return;
@@ -1188,27 +1149,41 @@ impl WorldData {
         if sx == 0 || sy == 0 || sz == 0 {
             return;
         }
-        // streaming-v2 Phase 3d (always-streaming WRITE-path) — lazy-grow
-        // `chunks_cpu` to full extent so this uniform-fill path can write
-        // `chunks_cpu[ci] = new_state` without the `ci >= chunks_cpu.len()`
-        // gate dropping the edit. Same pattern as `set_voxels_batch` above.
-        if snapshot.is_some() {
-            let total_chunks = (sx * sy * sz) as usize;
-            if self.chunks_cpu.len() < total_chunks {
-                self.chunks_cpu.resize(total_chunks, 0);
-            }
-        }
+        // streaming-v2 Phase 3e (port-as-is, OLD `streaming-edit-w2`
+        // `03-design.md` § 5) — R26 spatial-CPU-mirror layout. The GPU
+        // `apply_chunk_change` shader already routes through
+        // `streaming_chunk_index_wc`; this function's only divergence from
+        // R26 was the CPU-mirror flat-index write. The fix derives the
+        // spatial CPU index via the same resolver.
+        let size_in_chunks = self.size_in_chunks;
+        let streaming = residency.filter(|r| r.window.capacity() > 1);
         let mut batch = crate::aadf::edit::EditBatch::default();
         for &ChunkUniformEdit { pos: chunk_pos, ty: ty_opt } in chunks {
-            if chunk_pos.x >= sx || chunk_pos.y >= sy || chunk_pos.z >= sz {
+            let chunk_pos = [chunk_pos.x, chunk_pos.y, chunk_pos.z];
+            // Non-streaming bounds check: chunk_pos must be inside the
+            // fixed world's chunk extent. Streaming presets skip this —
+            // the streaming world is effectively infinite from the
+            // brush's POV and out-of-window chunks page-fault to None
+            // in the resolver below (silent drop).
+            if streaming.is_none()
+                && (chunk_pos[0] >= sx || chunk_pos[1] >= sy || chunk_pos[2] >= sz)
+            {
                 continue;
             }
-            let ci = (chunk_pos.x
-                + chunk_pos.y * sx
-                + chunk_pos.z * sx * sy) as usize;
-            if ci >= self.chunks_cpu.len() {
-                continue;
-            }
+            // R26 spatial chunk index — streaming routes through the
+            // page-table; non-streaming uses the flat formula.
+            let chunk_idx_spatial: u32 = match streaming {
+                Some(r) => match crate::streaming::chunk_index::streaming_chunk_index(
+                    chunk_pos,
+                    &r.window,
+                    size_in_chunks,
+                ) {
+                    Some(idx) if idx != crate::streaming::chunk_index::EMPTY_SLOT_IDX => idx,
+                    _ => continue, // page-fault → drop the edit
+                },
+                None => chunk_pos[0] + chunk_pos[1] * sx + chunk_pos[2] * sx * sy,
+            };
+            let ci = chunk_idx_spatial as usize;
             // Encode the new chunk state.
             // - `Some(t)` with `t != EMPTY` → UniformFull(t) → state=1 | type.
             // - `None` OR `Some(EMPTY)` → Empty (AADF=0; W3 GPU queue will
@@ -1219,21 +1194,20 @@ impl WorldData {
                 }
                 _ => 0u32, // Empty with AADF=0
             };
-            // streaming-v2 Phase 3d — under streaming the "OLD chunk
-            // state" lives on the GPU's `chunks_buffer` (= mirrored in the
-            // snapshot's `chunks_shadow`), NOT in the empty `chunks_cpu`.
-            // Read from the snapshot when wired; fall back to the CPU
-            // mirror otherwise.
-            let old_state = match snapshot {
-                Some(snap) => snap.chunk_at_spatial(ci as u32).unwrap_or(0),
-                None => self.chunks_cpu[ci],
-            };
+            let old_state = self.chunks_cpu.get(ci).copied().unwrap_or(0);
             if old_state == new_state {
                 continue; // No-op write.
             }
+            // Lazy-extend the CPU mirror to cover the spatial index (under
+            // streaming the mirror is typically empty so this grows it
+            // sparsely; under non-streaming the mirror is already sized
+            // to the world).
+            if self.chunks_cpu.len() <= ci {
+                self.chunks_cpu.resize(ci + 1, 0);
+            }
             self.chunks_cpu[ci] = new_state;
             batch.changed_chunks.push([
-                crate::aadf::edit::pack_chunk_pos([chunk_pos.x, chunk_pos.y, chunk_pos.z]),
+                crate::aadf::edit::pack_chunk_pos(chunk_pos),
                 new_state,
             ]);
             // SetChunk's AddChangedChunk gate.
@@ -1241,9 +1215,9 @@ impl WorldData {
             let new_has_content = (new_state >> 30) != 0;
             if old_has_content != new_has_content || !new_has_content {
                 self.pending_edits.edited_groups.push([
-                    chunk_pos.x / CELL_DIM as u32,
-                    chunk_pos.y / CELL_DIM as u32,
-                    chunk_pos.z / CELL_DIM as u32,
+                    chunk_pos[0] / CELL_DIM as u32,
+                    chunk_pos[1] / CELL_DIM as u32,
+                    chunk_pos[2] / CELL_DIM as u32,
                 ]);
             }
         }
@@ -1369,7 +1343,7 @@ mod tests {
     #[test]
     fn ray_traversal_misses_empty_world() {
         let wd = make_empty_world(UVec3::new(2, 2, 2));
-        let hit = wd.ray_traversal(Vec3::new(1.0, 16.0, 1.0), Vec3::X, None, None);
+        let hit = wd.ray_traversal(Vec3::new(1.0, 16.0, 1.0), Vec3::X, None);
         assert!(hit.is_none(), "expected empty world miss; got {hit:?}");
     }
 
@@ -1403,8 +1377,8 @@ mod tests {
         // fresh slots on every call, while `set_voxels_batch` appends once
         // per affected chunk).
         for &VoxelEdit { pos, ty } in &edits {
-            let a = wd_a.get_voxel_type(pos, None, None);
-            let b = wd_b.get_voxel_type(pos, None, None);
+            let a = wd_a.get_voxel_type(pos);
+            let b = wd_b.get_voxel_type(pos);
             assert_eq!(a, b, "voxel at {pos:?}: per-voxel={a:?} batched={b:?}");
             assert_eq!(b, Some(ty), "voxel at {pos:?}: expected {ty:?}, got {b:?}");
         }
@@ -1456,7 +1430,7 @@ mod tests {
         // Shoot a ray from outside the world (along -X looking +X) toward (5,5,5).
         let origin = Vec3::new(-5.0, 5.5, 5.5);
         let dir = Vec3::X;
-        let hit = wd.ray_traversal(origin, dir, None, None).expect("expected hit");
+        let hit = wd.ray_traversal(origin, dir, None).expect("expected hit");
         assert_eq!(hit.voxel_pos, IVec3::new(5, 5, 5));
         assert_eq!(hit.voxel_type, VoxelTypeId(7));
     }
@@ -1469,7 +1443,7 @@ mod tests {
         wd.set_voxel(IVec3::new(10, 5, 5), VoxelTypeId(7));
         let origin = Vec3::new(0.5, 5.5, 5.5);
         let dir = Vec3::X;
-        let hit = wd.ray_traversal(origin, dir, None, None).expect("hit expected");
+        let hit = wd.ray_traversal(origin, dir, None).expect("hit expected");
         // Face normal for a +X ray hitting a voxel from -X: normal is -X.
         // C# WorldData.cs:461 — normal = mask × (rayDir<0 ? +1 : -1). For a
         // pure +X ray, mask after stepping = (1,0,0), rayDir.x > 0 so factor
@@ -1515,7 +1489,7 @@ mod tests {
         wd.set_voxel(IVec3::new(10, 5, 5), VoxelTypeId(7));
         let origin = Vec3::new(0.5, 5.5, 5.5);
         let dir = Vec3::X;
-        let hit = wd.ray_traversal(origin, dir, None, None).expect("hit");
+        let hit = wd.ray_traversal(origin, dir, None).expect("hit");
         let reconstructed = origin + dir * hit.distance;
         assert!(
             (reconstructed - hit.world_pos).length() < 1e-3,
@@ -1544,13 +1518,13 @@ mod tests {
             for y in 0..=3 {
                 for z in 0..=3 {
                     let p = IVec3::new(x, y, z);
-                    around.push((p, wd.get_voxel_type(p, None, None)));
+                    around.push((p, wd.get_voxel_type(p)));
                 }
             }
         }
         wd.set_voxels_batch(&[VoxelEdit { pos: IVec3::new(1, 0, 0), ty: VoxelTypeId(2) }], None);
         assert_eq!(
-            wd.get_voxel_type(IVec3::new(1, 0, 0), None, None),
+            wd.get_voxel_type(IVec3::new(1, 0, 0)),
             Some(VoxelTypeId(2)),
             "clicked voxel must be the target type"
         );
@@ -1558,7 +1532,7 @@ mod tests {
             if *p == IVec3::new(1, 0, 0) {
                 continue;
             }
-            let post = wd.get_voxel_type(*p, None, None);
+            let post = wd.get_voxel_type(*p);
             assert_eq!(
                 pre, &post,
                 "voxel at {p:?} changed unexpectedly: pre={pre:?} post={post:?}"
@@ -1584,13 +1558,13 @@ mod tests {
             for y in 4..=6 {
                 for z in 4..=6 {
                     let p = IVec3::new(x, y, z);
-                    around.push((p, wd.get_voxel_type(p, None, None)));
+                    around.push((p, wd.get_voxel_type(p)));
                 }
             }
         }
         wd.set_voxels_batch(&[VoxelEdit { pos: IVec3::new(5, 5, 5), ty: VoxelTypeId(2) }], None);
         assert_eq!(
-            wd.get_voxel_type(IVec3::new(5, 5, 5), None, None),
+            wd.get_voxel_type(IVec3::new(5, 5, 5)),
             Some(VoxelTypeId(2)),
             "clicked voxel must be the target type"
         );
@@ -1598,7 +1572,7 @@ mod tests {
             if *p == IVec3::new(5, 5, 5) {
                 continue;
             }
-            let post = wd.get_voxel_type(*p, None, None);
+            let post = wd.get_voxel_type(*p);
             assert_eq!(
                 pre, &post,
                 "voxel at {p:?} changed unexpectedly: pre={pre:?} post={post:?}"
@@ -1632,7 +1606,7 @@ mod tests {
         ], None);
         // Sanity — middle is empty before the edit.
         assert_eq!(
-            wd.get_voxel_type(IVec3::new(5, 5, 5), None, None),
+            wd.get_voxel_type(IVec3::new(5, 5, 5)),
             Some(VoxelTypeId::EMPTY),
             "pre-edit centre voxel must be empty"
         );
@@ -1643,7 +1617,7 @@ mod tests {
             for y in 4..=6 {
                 for z in 4..=6 {
                     let p = IVec3::new(x, y, z);
-                    around.push((p, wd.get_voxel_type(p, None, None)));
+                    around.push((p, wd.get_voxel_type(p)));
                 }
             }
         }
@@ -1652,7 +1626,7 @@ mod tests {
         wd.set_voxels_batch(&[VoxelEdit { pos: IVec3::new(5, 5, 5), ty: VoxelTypeId(2) }], None);
         // The clicked voxel is the target type.
         assert_eq!(
-            wd.get_voxel_type(IVec3::new(5, 5, 5), None, None),
+            wd.get_voxel_type(IVec3::new(5, 5, 5)),
             Some(VoxelTypeId(2)),
             "clicked voxel must be the target type"
         );
@@ -1661,7 +1635,7 @@ mod tests {
             if *p == IVec3::new(5, 5, 5) {
                 continue;
             }
-            let post = wd.get_voxel_type(*p, None, None);
+            let post = wd.get_voxel_type(*p);
             assert_eq!(
                 pre, &post,
                 "voxel at {p:?} changed unexpectedly: pre={pre:?} post={post:?} \

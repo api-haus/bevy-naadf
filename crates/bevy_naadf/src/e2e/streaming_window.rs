@@ -15,8 +15,8 @@
 //! ## What this gate asserts (3b shape)
 //!
 //! 1. The streaming preset installs without panicking (= VRAM pre-flight
-//!    succeeds; `Residency` resource gets inserted; `WorldDataSnapshot` is
-//!    present and empty).
+//!    succeeds; `Residency` resource gets inserted; the `WorldData` CPU
+//!    mirror is present and empty — lazily grown by the WRITE path).
 //! 2. After the standard driver's Warmup→Settle→Shoot phases run, the
 //!    streaming `Residency::diagnostics()` reports:
 //!    - `bound_slots > 0` — the cold-start admission loop ran.
@@ -26,10 +26,7 @@
 //!    chain produced *something* the renderer can sample").
 //!
 //! Failure of (1) panics. Failure of (2)/(3) FAILS the gate's assert with a
-//! diagnostic. The gate may FAIL initially at 3b — the brief explicitly
-//! notes "the gate may FAIL initially — the empty WorldDataSnapshot means
-//! no edits work yet — but the streaming preset should at least cold-start
-//! + walk + emit windowed slot map state".
+//! diagnostic.
 //!
 //! ## `pin_streaming_window_camera`
 //!

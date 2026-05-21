@@ -1160,8 +1160,8 @@ pub fn e2e_driver(
                         println!(
                             "e2e_render: streaming-mouse-pick PASS — analytical \
                              + framebuffer assertions green; \
-                             ray_traversal + WorldDataSnapshot READ-path \
-                             returned a hit AND the brush dispatched."
+                             ray_traversal over the streaming CPU-mirror READ \
+                             path returned a hit AND the brush dispatched."
                         );
                     } else if vox_gpu_construction_mode {
                         println!(

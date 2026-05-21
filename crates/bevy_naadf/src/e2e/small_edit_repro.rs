@@ -220,7 +220,7 @@ pub fn apply_small_edit_repro_edit(
         affected.len()
     );
     for v in &affected {
-        let pre = world_data.get_voxel_type(*v, None, None);
+        let pre = world_data.get_voxel_type(*v);
         println!("  pre-edit voxel {:?} type={:?}", v, pre);
     }
 
@@ -228,12 +228,12 @@ pub fn apply_small_edit_repro_edit(
         "e2e_render --small-edit-repro: calling cube_brush pos={:?} radius={} ty={} is_erase={}",
         pos, radius, ty.raw(), is_erase,
     );
-    crate::editor::tools::cube_brush(world_data, pos, radius, ty, is_erase, None, None);
+    crate::editor::tools::cube_brush(world_data, pos, radius, ty, is_erase, None);
 
     // Post-edit verification: each predicted voxel must now be `ty`.
     let mut wrong = 0;
     for v in &affected {
-        let post = world_data.get_voxel_type(*v, None, None);
+        let post = world_data.get_voxel_type(*v);
         let ok = post == Some(ty);
         println!(
             "  post-edit voxel {:?} type={:?} {}",

@@ -162,8 +162,6 @@ pub fn setup_test_grid(mut commands: Commands, args: Res<AppArgs>) {
 /// - `NoiseChunkSource` — chunk_source for the streaming preset (drives the
 ///   GPU noise dispatch)
 /// - `Residency` — sliding-window slot table
-/// - `WorldDataSnapshot` — Phase 3b empty scaffold; population is 3c's job
-///   (per `03-write-path-design.md` § 4 Option B)
 /// - `InitialCameraPose` — world-centre, sea_level + 32 up, looking +X
 /// - `CameraAbsolutePosition` (via `install_streaming_camera_position`)
 ///
@@ -178,7 +176,6 @@ fn install_procedural_streaming_world(
 ) {
     use crate::streaming::{
         assert_vram_budget_sufficient, chunk_source::NoiseChunkSource, Residency,
-        WorldDataSnapshot,
     };
 
     // Pre-flight VRAM budget check (panics on under-budget).
@@ -234,15 +231,6 @@ fn install_procedural_streaming_world(
     // Residency manager — fresh-empty; the per-frame driver populates
     // `admissions_this_frame` on the first tick after the camera spawns.
     commands.insert_resource(Residency::empty(args.max_segments_per_frame));
-
-    // streaming-v2 Phase 3b — empty `WorldDataSnapshot` scaffold (Option B
-    // per `03-write-path-design.md` § 4). Population is 3c's job (per-
-    // admission GPU→CPU readback into the shadow buffers); consumers in
-    // `aadf/edit.rs::build_chunk_edit_window_from_world` land in 3d.
-    let max_slots = (crate::WORLD_SIZE_IN_SEGMENTS.x
-        * crate::WORLD_SIZE_IN_SEGMENTS.y
-        * crate::WORLD_SIZE_IN_SEGMENTS.z) as usize;
-    commands.insert_resource(WorldDataSnapshot::new(max_slots));
 
     // Camera spawn at the centre of the X/Z window per old branch's v1
     // assumption #9. The world is `WORLD_SIZE_IN_VOXELS = (4096, 512, 4096)`

@@ -140,14 +140,23 @@ impl BlockHashingHandler {
         hash
     }
 
-    /// Look up or insert a block's voxel slot. Mirrors C# `AddBlock`.
+    /// Look up or insert a block's voxel slot at a caller-supplied spatial
+    /// pointer. Mirrors C# `AddBlock` but uses R26 spatial-address discipline
+    /// instead of cursor allocation
+    /// (`docs/orchestrate/streaming-edit-w2/03-design.md` § 2.4).
     ///
     /// Returns `(voxel_pointer, is_new)`:
     ///   - `is_new == false`: the block already existed in the map — its
-    ///     `use_count` was incremented, no new slot allocated.
-    ///   - `is_new == true`: a fresh slot was allocated (from the free list
-    ///     or by extending `voxels_cpu`) and `voxel_pairs` was copied into
-    ///     it. The caller must push the slot's data to the GPU upload queue.
+    ///     `use_count` was incremented, no new slot allocated. The returned
+    ///     `voxel_pointer` is the **previously-registered spatial address**;
+    ///     the caller decides whether to use it (dedup) or stick with their
+    ///     own `spatial_ptr` (R26 streaming, where two chunks with identical
+    ///     content MUST live at different spatial addresses).
+    ///   - `is_new == true`: a fresh slot was registered at `spatial_ptr`,
+    ///     and `voxel_pairs` was written into `voxels_cpu` at that offset
+    ///     (resizing `voxels_cpu` if needed). The caller must push the
+    ///     slot's data to the GPU upload queue using `spatial_ptr` as the
+    ///     change_pointer.
     ///
     /// The match check is **byte-equal** on the 32 u32s, not just hash
     /// equality — hash collisions are handled via linear probing.
@@ -156,6 +165,7 @@ impl BlockHashingHandler {
         hash: u32,
         voxel_pairs: &[u32],
         voxels_cpu: &mut Vec<u32>,
+        spatial_ptr: u32,
     ) -> (u32, bool) {
         debug_assert_eq!(voxel_pairs.len(), BLOCK_VOXEL_PAIRS);
         let mask = (self.map_size as u32).wrapping_sub(1);
@@ -163,8 +173,9 @@ impl BlockHashingHandler {
         for _ in 0..self.probe_cap {
             let entry = self.map[idx];
             if entry.voxels_pointer == 0 {
-                // Empty slot → allocate a fresh voxel slot, register.
-                let ptr = self.alloc_voxel_slot(voxel_pairs, voxels_cpu);
+                // Empty slot → write at the caller-supplied spatial pointer,
+                // register.
+                let ptr = self.alloc_voxel_slot(voxel_pairs, voxels_cpu, spatial_ptr);
                 self.map[idx] = BlockHashEntry {
                     voxels_pointer: ptr,
                     use_count: 1,
@@ -176,12 +187,16 @@ impl BlockHashingHandler {
             }
             if entry.hash == hash {
                 let base = entry.voxels_pointer as usize;
-                let existing = &voxels_cpu[base..base + BLOCK_VOXEL_PAIRS];
-                if existing == voxel_pairs {
-                    self.map[idx].use_count += 1;
-                    return (entry.voxels_pointer, false);
+                if base + BLOCK_VOXEL_PAIRS <= voxels_cpu.len() {
+                    let existing = &voxels_cpu[base..base + BLOCK_VOXEL_PAIRS];
+                    if existing == voxel_pairs {
+                        self.map[idx].use_count += 1;
+                        return (entry.voxels_pointer, false);
+                    }
                 }
-                // Hash collision — keep probing.
+                // Hash collision (or stale entry past current voxels_cpu
+                // end — should not happen with spatial pointers but guard
+                // defensively) — keep probing.
             }
             idx = ((idx as u32 + 1) & mask) as usize;
         }
@@ -338,19 +353,30 @@ impl BlockHashingHandler {
         self.map_size
     }
 
+    /// Write `voxel_pairs` into `voxels_cpu` at the caller-supplied spatial
+    /// pointer. Resizes `voxels_cpu` to cover the spatial offset if needed
+    /// (under R26 the CPU mirror lazily grows to match the GPU's slot-major
+    /// spatial layout — see
+    /// `docs/orchestrate/streaming-edit-w2/03-design.md` § 4.1).
+    ///
+    /// The pre-R26 cursor-allocation path (`free_voxel_slots.pop_front()` or
+    /// `voxels_cpu.len() as u32` append) is GONE — under R26 the spatial
+    /// pointer IS the canonical address. The `free_voxel_slots` queue is
+    /// kept as dead state (see § 12.2 of the design) so the diff stays
+    /// minimal; a follow-up dispatch removes `BlockHashingHandler` entirely.
     fn alloc_voxel_slot(
         &mut self,
         voxel_pairs: &[u32],
         voxels_cpu: &mut Vec<u32>,
+        spatial_ptr: u32,
     ) -> u32 {
-        if let Some(reuse) = self.free_voxel_slots.pop_front() {
-            let base = reuse as usize;
-            voxels_cpu[base..base + BLOCK_VOXEL_PAIRS].copy_from_slice(voxel_pairs);
-            return reuse;
+        let base = spatial_ptr as usize;
+        let needed = base + BLOCK_VOXEL_PAIRS;
+        if voxels_cpu.len() < needed {
+            voxels_cpu.resize(needed, 0);
         }
-        let ptr = voxels_cpu.len() as u32;
-        voxels_cpu.extend_from_slice(voxel_pairs);
-        ptr
+        voxels_cpu[base..needed].copy_from_slice(voxel_pairs);
+        spatial_ptr
     }
 
     fn resize_if_needed(&mut self) {
@@ -459,7 +485,11 @@ mod tests {
         let mut voxels = vec![0u32]; // sentinel slot at 0
         let block = make_block(1);
         let hash = h.compute_hash(&block);
-        let (ptr, is_new) = h.add_block(hash, &block, &mut voxels);
+        // streaming-v2 Phase 3e — caller-supplied spatial pointer; match the
+        // legacy `voxels_cpu.len()` cursor for this unit test (= 1, just past
+        // the sentinel).
+        let spatial_ptr = voxels.len() as u32;
+        let (ptr, is_new) = h.add_block(hash, &block, &mut voxels, spatial_ptr);
         assert!(is_new);
         assert_eq!(ptr, 1, "first slot follows the sentinel at offset 0");
         assert_eq!(voxels.len(), 1 + BLOCK_VOXEL_PAIRS);
@@ -474,8 +504,10 @@ mod tests {
         let mut voxels = vec![0u32];
         let block = make_block(1);
         let hash = h.compute_hash(&block);
-        let (ptr1, new1) = h.add_block(hash, &block, &mut voxels);
-        let (ptr2, new2) = h.add_block(hash, &block, &mut voxels);
+        let ptr1_spatial = voxels.len() as u32;
+        let (ptr1, new1) = h.add_block(hash, &block, &mut voxels, ptr1_spatial);
+        let ptr2_spatial = voxels.len() as u32;
+        let (ptr2, new2) = h.add_block(hash, &block, &mut voxels, ptr2_spatial);
         assert!(new1);
         assert!(!new2);
         assert_eq!(ptr1, ptr2);
@@ -494,15 +526,19 @@ mod tests {
         let b = make_block(2);
         let hash_a = h.compute_hash(&a);
         let hash_b = h.compute_hash(&b);
-        let (ptr_a, _) = h.add_block(hash_a, &a, &mut voxels);
+        let ptr_a_spatial = voxels.len() as u32;
+        let (ptr_a, _) = h.add_block(hash_a, &a, &mut voxels, ptr_a_spatial);
         // Force a collision: add `b` at the SAME hash slot — the probe finds
         // the slot occupied with non-matching content and probes next.
-        let (ptr_b, is_new_b) = h.add_block(hash_a, &b, &mut voxels);
+        let ptr_b_spatial = voxels.len() as u32;
+        let (ptr_b, is_new_b) = h.add_block(hash_a, &b, &mut voxels, ptr_b_spatial);
         assert!(is_new_b);
         assert_ne!(ptr_a, ptr_b);
         // Both `a` and `b` still round-trip cleanly.
-        let (ptr_a2, _) = h.add_block(hash_a, &a, &mut voxels);
-        let (ptr_b2, _) = h.add_block(hash_a, &b, &mut voxels);
+        let ptr_a2_spatial = voxels.len() as u32;
+        let (ptr_a2, _) = h.add_block(hash_a, &a, &mut voxels, ptr_a2_spatial);
+        let ptr_b2_spatial = voxels.len() as u32;
+        let (ptr_b2, _) = h.add_block(hash_a, &b, &mut voxels, ptr_b2_spatial);
         assert_eq!(ptr_a, ptr_a2);
         assert_eq!(ptr_b, ptr_b2);
         // Hash `b` correctly even though it was added under `hash_a` — the
@@ -518,9 +554,11 @@ mod tests {
         let mut voxels = vec![0u32];
         let block = make_block(3);
         let hash = h.compute_hash(&block);
-        let (ptr, _) = h.add_block(hash, &block, &mut voxels);
+        let spatial1 = voxels.len() as u32;
+        let (ptr, _) = h.add_block(hash, &block, &mut voxels, spatial1);
         // Add again → use_count = 2.
-        let _ = h.add_block(hash, &block, &mut voxels);
+        let spatial2 = voxels.len() as u32;
+        let _ = h.add_block(hash, &block, &mut voxels, spatial2);
         // First delete: count goes 2 → 1, NOT freed.
         let freed_first = h.delete_block(hash, ptr);
         assert!(!freed_first);
@@ -531,28 +569,41 @@ mod tests {
         assert_eq!(h.free_voxel_slots.front().copied(), Some(ptr));
     }
 
-    /// Freed slot is reused on next add — `voxels_cpu` doesn't grow.
+    /// Under R26 spatial-address discipline, `alloc_voxel_slot` writes at the
+    /// caller-supplied spatial pointer (no free-list reuse). After A is
+    /// `delete_block`'d, adding B (different content) writes B at its own
+    /// caller-supplied pointer — the freed slot is NOT reused by the
+    /// handler.
     #[test]
-    fn freed_slot_reused_on_next_add() {
+    fn r26_alloc_writes_at_caller_supplied_spatial_ptr() {
         let mut h = BlockHashingHandler::new();
         let mut voxels = vec![0u32];
         let a = make_block(4);
         let hash_a = h.compute_hash(&a);
-        let (ptr_a, _) = h.add_block(hash_a, &a, &mut voxels);
+        let ptr_a_spatial = voxels.len() as u32;
+        let (ptr_a, _) = h.add_block(hash_a, &a, &mut voxels, ptr_a_spatial);
         // Free A.
         assert!(h.delete_block(hash_a, ptr_a));
         let len_after_free = voxels.len();
-        // Add B (different content) — should reuse A's slot.
+        // Add B (different content) at a caller-supplied spatial pointer that
+        // would be the natural "append cursor".
         let b = make_block(5);
         let hash_b = h.compute_hash(&b);
-        let (ptr_b, is_new) = h.add_block(hash_b, &b, &mut voxels);
+        let ptr_b_spatial = voxels.len() as u32;
+        let (ptr_b, is_new) = h.add_block(hash_b, &b, &mut voxels, ptr_b_spatial);
         assert!(is_new);
-        assert_eq!(ptr_b, ptr_a, "B should reuse A's freed slot");
-        assert_eq!(voxels.len(), len_after_free, "voxels_cpu must not grow");
+        // R26: ptr_b == caller's spatial pointer, NOT A's freed slot.
+        assert_eq!(ptr_b, ptr_b_spatial);
+        // B's content lands at ptr_b.
         assert_eq!(
             &voxels[ptr_b as usize..ptr_b as usize + BLOCK_VOXEL_PAIRS],
             &b[..]
         );
+        // No-op assertion: voxels grew (the previously-freed A slot is
+        // separate from B's new spatial slot). Pre-3e this test was
+        // "freed_slot_reused_on_next_add"; under R26 the assumption no
+        // longer holds.
+        let _ = len_after_free;
     }
 
     /// `seed_block` registers an existing pointer without appending to
@@ -588,8 +639,9 @@ mod tests {
         // Now simulate an edit-time `add_block` on the unchanged content.
         // It must return the original pointer (not append + return an end
         // pointer). This is the exact bug-1 scenario.
+        let edit_spatial = voxels.len() as u32;
         let (edit_ptr, edit_is_new) =
-            h.add_block(hash, &block, &mut voxels);
+            h.add_block(hash, &block, &mut voxels, edit_spatial);
         assert!(!edit_is_new, "unchanged content must dedup to seeded slot");
         assert_eq!(
             edit_ptr, existing_ptr,
@@ -615,14 +667,17 @@ mod tests {
         for seed in 1..=200u8 {
             let block = make_block(seed);
             let hash = h.compute_hash(&block);
-            let (ptr, _) = h.add_block(hash, &block, &mut voxels);
+            let spatial_ptr = voxels.len() as u32;
+            let (ptr, _) = h.add_block(hash, &block, &mut voxels, spatial_ptr);
             hashes_and_ptrs.push((hash, ptr));
         }
         assert!(h.map_size() > initial_size, "map should have grown");
         // Re-lookup every block — should all return the same pointer.
         for (i, (hash, ptr)) in hashes_and_ptrs.iter().enumerate() {
             let block = make_block((i + 1) as u8);
-            let (re_ptr, is_new) = h.add_block(*hash, &block, &mut voxels);
+            let re_spatial = voxels.len() as u32;
+            let (re_ptr, is_new) =
+                h.add_block(*hash, &block, &mut voxels, re_spatial);
             assert!(!is_new, "block #{i} should already exist post-resize");
             assert_eq!(re_ptr, *ptr, "ptr stable across resize for block #{i}");
         }

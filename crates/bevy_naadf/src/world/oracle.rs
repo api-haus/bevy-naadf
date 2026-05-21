@@ -72,37 +72,41 @@ pub(crate) fn set_voxel(world: &mut WorldData, pos: IVec3, ty: VoxelTypeId) {
     // Decode the existing chunk's voxels into an edit window, set the
     // voxel, re-encode through `process_edit_batch`.
     //
-    // Oracle path — no snapshot consultation (oracle is the bit-exact
-    // CPU-mirror-only reference path; matches the pre-streaming-v2
-    // behaviour verbatim).
+    // Oracle path — diagnostic, non-streaming only; the bit-exact
+    // CPU-mirror-only reference path.
     let mut window = crate::aadf::edit::build_chunk_edit_window_from_world(
         &world.chunks_cpu,
         &world.blocks_cpu,
         &world.voxels_cpu,
-        None,
         chunk_idx,
-        chunk_idx as u32,
     );
     crate::aadf::edit::set_voxel_in_window(&mut window, voxel_in_chunk, ty.raw());
-    // Run the edit batch with cursors starting at the end of the existing
-    // buffers (we never reuse existing slots — the simplified port appends
-    // fresh).
-    let v_cursor = world.voxels_cpu.len() as u32;
-    let b_cursor = world.blocks_cpu.len() as u32;
-    let (mut batch, _new_v, _new_b) = crate::aadf::edit::process_edit_batch(
-        &window,
-        &[(chunk, 0)],
-        v_cursor,
-        b_cursor,
-    );
-    // Apply to CPU buffers using the typed iter helpers (Step-4 helpers).
-    for (_ptr, voxels) in batch.iter_voxel_edits() {
-        world.voxels_cpu.extend_from_slice(voxels);
+    // streaming-v2 Phase 3e (port-as-is, OLD `streaming-edit-w2`
+    // `03-design.md` § 3.2) — R26 spatial change-pointer derivation via a
+    // closure resolver. The oracle path is non-streaming diagnostic only,
+    // so the resolver is the flat pass-through formula.
+    let size_in_chunks = world.size_in_chunks;
+    let mut batch = crate::aadf::edit::process_edit_batch(&window, &[(chunk, 0)], |p| {
+        Some(p[0] + p[1] * size_in_chunks.x + p[2] * size_in_chunks.x * size_in_chunks.y)
+    });
+    // Apply the spatial-addressed records to the CPU mirror. The pointers
+    // in `batch.changed_voxels` / `changed_blocks` are R26 spatial
+    // addresses; `voxels_cpu` / `blocks_cpu` grow lazily to cover them.
+    for (voxel_ptr, voxels) in batch.iter_voxel_edits() {
+        let needed = voxel_ptr as usize + 32;
+        if world.voxels_cpu.len() < needed {
+            world.voxels_cpu.resize(needed, 0);
+        }
+        world.voxels_cpu[voxel_ptr as usize..needed].copy_from_slice(voxels);
     }
-    for (idx, (_ptr, blocks)) in batch.iter_block_edits().enumerate() {
-        // The pointer we wrote into `blocks_cpu` is `b_cursor + idx * 64`.
-        let block_ptr = b_cursor + (idx as u32) * 64;
-        crate::aadf::edit::apply_block_edit_cpu(&mut world.blocks_cpu, block_ptr, blocks);
+    for (block_ptr, blocks) in batch.iter_block_edits() {
+        let target_len = block_ptr as usize + 64;
+        if world.blocks_cpu.len() < target_len {
+            world.blocks_cpu.resize(target_len, 0);
+        }
+        let mut raw = [0u32; 64];
+        raw[..64].copy_from_slice(blocks);
+        crate::aadf::edit::apply_block_edit_cpu(&mut world.blocks_cpu, block_ptr, &raw);
     }
     // Update the chunks CPU buffer entry for this chunk.
     for entry in &batch.changed_chunks {
@@ -202,9 +206,7 @@ pub(crate) fn set_voxels_batch_oracle(world: &mut WorldData, edits: &[VoxelEdit]
             &world.chunks_cpu,
             &world.blocks_cpu,
             &world.voxels_cpu,
-            None,
             chunk_idx,
-            chunk_idx as u32,
         );
         window_slice.copy_from_slice(&decoded);
         for (voxel_in_chunk, ty) in per_chunk_edits {
@@ -215,26 +217,31 @@ pub(crate) fn set_voxels_batch_oracle(world: &mut WorldData, edits: &[VoxelEdit]
         return;
     }
 
-    let v_cursor = world.voxels_cpu.len() as u32;
-    let b_cursor = world.blocks_cpu.len() as u32;
-    let (mut batch, _new_v, _new_b) = crate::aadf::edit::process_edit_batch(
-        &edit_data,
-        &edited_chunks,
-        v_cursor,
-        b_cursor,
-    );
+    // streaming-v2 Phase 3e (port-as-is, OLD `streaming-edit-w2`
+    // `03-design.md` § 3.3) — R26 spatial-pointer derivation via a closure
+    // resolver. The oracle path is non-streaming diagnostic only, so the
+    // resolver is the flat pass-through formula.
+    let size_in_chunks = world.size_in_chunks;
+    let mut batch = crate::aadf::edit::process_edit_batch(&edit_data, &edited_chunks, |p| {
+        Some(p[0] + p[1] * size_in_chunks.x + p[2] * size_in_chunks.x * size_in_chunks.y)
+    });
 
-    // Step-4 helpers replace the hand-rolled `chunks_exact(33|65)` loops.
-    for (_ptr, voxels) in batch.iter_voxel_edits() {
-        world.voxels_cpu.extend_from_slice(voxels);
+    // Apply the spatial-addressed records to the CPU mirror.
+    for (voxel_ptr, voxels) in batch.iter_voxel_edits() {
+        let needed = voxel_ptr as usize + 32;
+        if world.voxels_cpu.len() < needed {
+            world.voxels_cpu.resize(needed, 0);
+        }
+        world.voxels_cpu[voxel_ptr as usize..needed].copy_from_slice(voxels);
     }
-    for (idx, (_ptr, blocks)) in batch.iter_block_edits().enumerate() {
-        let block_ptr = b_cursor + (idx as u32) * 64;
-        let target_len = (block_ptr + 64) as usize;
+    for (block_ptr, blocks) in batch.iter_block_edits() {
+        let target_len = block_ptr as usize + 64;
         if world.blocks_cpu.len() < target_len {
             world.blocks_cpu.resize(target_len, 0);
         }
-        crate::aadf::edit::apply_block_edit_cpu(&mut world.blocks_cpu, block_ptr, blocks);
+        let mut raw = [0u32; 64];
+        raw[..64].copy_from_slice(blocks);
+        crate::aadf::edit::apply_block_edit_cpu(&mut world.blocks_cpu, block_ptr, &raw);
     }
     for entry in &batch.changed_chunks {
         let [cx, cy, cz] = crate::aadf::edit::unpack_chunk_pos(entry[0]);

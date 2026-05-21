@@ -6,29 +6,20 @@
 //! [`crate::editor::pick_and_dispatch_brush`] and asserts both an analytical
 //! ray_traversal invariant AND a framebuffer pixel-delta floor.
 //!
-//! ## Why this gate exists (Phase 3c framing)
+//! ## Why this gate exists
 //!
-//! At 3c the **READ-path** lands: `ray_traversal` and `get_voxel_type`
-//! widen to consult `WorldDataSnapshot::chunk_at_spatial` under streaming;
-//! `pick_and_dispatch_brush` is extracted as a pure helper so e2e gates can
-//! drive a synthetic cursor without booting the editor's HUD machinery.
+//! The READ-path under streaming routes `ray_traversal` / `get_voxel_type`
+//! through the CPU mirror (`chunks_cpu` / `blocks_cpu` / `voxels_cpu`),
+//! with chunk-index resolution via the `streaming_chunk_index` page-table
+//! (port-as-is from OLD `feat/streaming-world`). `pick_and_dispatch_brush`
+//! is extracted as a pure helper so e2e gates can drive a synthetic cursor
+//! without booting the editor's HUD machinery.
 //!
-//! 3c does NOT land:
-//! - The per-admission GPU→CPU readback that populates the snapshot
-//!   (deferred to a follow-up; OLD branch's pattern in
-//!   `render/construction/readback.rs` requires the streaming admission GPU
-//!   producer arm which is also deferred).
-//! - The WRITE-path widening (3d).
-//!
-//! So at 3c the snapshot is **empty** under the streaming preset. The mouse-
-//! pick gate's analytical assertion (`hover_hit.is_some() && brush_fired`)
-//! FAILS — that is the documented PRE-FIX signal the gate is designed to
-//! catch. The user QA report ("mouse-hover doesn't register on streaming")
-//! and the audit § S7 root cause analysis converge on this failure mode.
-//!
-//! When the snapshot population path lands in a follow-up phase, the gate's
-//! analytical assertion flips to PASS — that's the structural fix's
-//! validation surface.
+//! The gate's analytical assertion (`hover_hit.is_some() && brush_fired`)
+//! passes when the mouse-pick ray descends through populated terrain. The
+//! user QA report ("mouse-hover doesn't register on streaming") and the
+//! audit § S7 root cause analysis converge on the streaming READ-path being
+//! the validation surface.
 //!
 //! ## Pre/post framebuffer captures
 //!
@@ -174,7 +165,6 @@ fn drive_mouse_pick(
     camera: &Camera,
     cam_gxf: &GlobalTransform,
     residency: Option<&crate::streaming::Residency>,
-    snapshot: Option<&crate::streaming::WorldDataSnapshot>,
 ) {
     let cursor_pos = match camera.logical_viewport_size() {
         Some(size) => size * 0.5,
@@ -210,7 +200,6 @@ fn drive_mouse_pick(
         cam_gxf,
         cursor_pos,
         residency,
-        snapshot,
         true,  // lmb_pressed
         true,  // lmb_just_pressed
         0.0,   // time_delta_secs (just_pressed snaps, no lerp)
@@ -251,7 +240,6 @@ pub fn apply_mouse_pick_and_capture_result(
     world_data: Option<ResMut<WorldData>>,
     oasis: Option<Res<super::oasis_edit_visual::OasisEditVisualState>>,
     residency: Option<Res<crate::streaming::Residency>>,
-    snapshot: Option<Res<crate::streaming::WorldDataSnapshot>>,
     camera: Option<Single<(&Camera, &GlobalTransform), With<Camera3d>>>,
 ) {
     let Some(args) = args else { return; };
@@ -274,7 +262,6 @@ pub fn apply_mouse_pick_and_capture_result(
                 cam_ref,
                 cam_gxf_ref,
                 residency.as_deref(),
-                snapshot.as_deref(),
             );
             MOUSE_PICK_FIRED.store(true, Ordering::SeqCst);
         } else {
@@ -383,16 +370,13 @@ impl Gate for StreamingMousePickGate {
 /// `EditDispatchResult` and the on-disk pre/post framebuffer PNGs and asserts:
 ///
 /// 1. **Analytical:** `pick_and_dispatch_brush` returned `Some(RayHit)` AND
-///    `brush_fired = true`. At 3c this FAILS because `ray_traversal`
-///    returns `None` on streaming (the snapshot is empty — readback
-///    population deferred to a follow-up).
+///    `brush_fired = true` — the mouse-pick ray descended through populated
+///    terrain via the streaming CPU mirror + `streaming_chunk_index`
+///    page-table.
 /// 2. **Framebuffer:** the post-click pre/post mean-pixel-delta over the
-///    central 30%×30% rect exceeds [`STREAMING_MOUSE_PICK_DIFF_FLOOR`]. At
-///    3c this FAILS because the click no-op'd and the framebuffer is
-///    unchanged.
+///    central 30%×30% rect exceeds [`STREAMING_MOUSE_PICK_DIFF_FLOOR`].
 ///
-/// Both clauses fire independent error messages — the orchestrator gets
-/// BOTH signals on a PRE-FIX run.
+/// Both clauses fire independent error messages.
 pub fn assert_streaming_mouse_pick() -> Result<String, String> {
     let result = take_mouse_pick_result().ok_or_else(|| {
         "streaming-mouse-pick gate FAIL — the gate's Update system never \
@@ -478,10 +462,9 @@ pub fn assert_streaming_mouse_pick() -> Result<String, String> {
         return Err(format!(
             "streaming-mouse-pick gate FAIL — BOTH analytical AND framebuffer assertions \
              failed. {analytical_msg}. {fb_msg}. \
-             This is the load-bearing PRE-FIX signal: ray_traversal returned None on the \
-             synthetic cursor pose (audit § S7 — sparse streaming CPU mirror at the snapshot \
-             layer); the brush never fired; the framebuffer is unchanged. Captures saved \
-             at {} and {}.",
+             ray_traversal returned None on the synthetic cursor pose (audit § S7 — \
+             streaming CPU-mirror READ path); the brush never fired; the framebuffer is \
+             unchanged. Captures saved at {} and {}.",
             before_path.display(),
             after_path.display(),
         ));
