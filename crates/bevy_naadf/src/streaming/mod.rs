@@ -29,6 +29,7 @@ pub mod chunk_source;
 pub mod noise_dispatch;
 pub mod noise_fastnoiselite;
 pub mod noise_fastnoiselite_cpu_oracle;
+pub mod pick_readback;
 pub mod residency;
 pub mod sliding_window;
 pub mod windowed_slot_map;
@@ -52,6 +53,11 @@ pub use chunk_index::{
 };
 pub use chunk_source::{
     ChunkSource, NoiseChunkSource, ProceduralStaticActive, SegmentSourceKind,
+};
+pub use pick_readback::{
+    decode_pick_gbuffer, f16_bits_to_f32, pick_world_pos, tick_pick_readback,
+    GpuPickHit, GpuPickReadback, GpuPickRequest, GpuPickResult,
+    PickReadbackStage, PICK_READBACK_BYTES, PICK_READBACK_STALL_BUDGET_FRAMES,
 };
 pub use noise_dispatch::{
     build_noise_terrain_params, build_noise_terrain_shader_src,
@@ -345,11 +351,28 @@ impl Plugin for StreamingPlugin {
         app.init_resource::<StreamingDiagnosticsLoggerState>()
             .add_systems(Last, log_streaming_diagnostics);
 
+        // streaming-v2 Phase 3f — bounded per-pick GPU→CPU readback for the
+        // streaming editor mouse-pick (`04-impl-3f-bounded-pick-readback.md`).
+        // The main-world `GpuPickRequest` (cursor pixel to resolve) +
+        // `GpuPickResult` (last resolved hit) are init'd unconditionally —
+        // the editor / e2e gate set the request, the pick path reads the
+        // result. Both are zero-sized-enough that non-streaming runs pay only
+        // the resource slots; the readback system early-returns when
+        // `FrameGpu` is absent.
+        app.init_resource::<pick_readback::GpuPickRequest>()
+            .init_resource::<pick_readback::GpuPickResult>();
+
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
         render_app
             .init_resource::<StreamingExtractRender>()
+            // streaming-v2 Phase 3f — the render-world cross-frame pick
+            // readback state machine. Runs in `ExtractSchedule` (it needs
+            // `ResMut<MainWorld>` to read `GpuPickRequest` + publish
+            // `GpuPickResult`), like `populate_cpu_mirror_from_gpu_producer`.
+            .init_resource::<pick_readback::GpuPickReadback>()
+            .add_systems(ExtractSchedule, pick_readback::tick_pick_readback)
             .add_systems(ExtractSchedule, extract_streaming_state)
             // streaming-v2 Phase 3d (always-streaming reframing,
             // 2026-05-21) — the former `upload_window_indirection` system

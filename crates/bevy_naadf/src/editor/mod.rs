@@ -35,7 +35,7 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
 use crate::editor::hud::EditorHudRoot;
-use crate::streaming::Residency;
+use crate::streaming::{GpuPickRequest, GpuPickResult, Residency};
 use crate::voxel::VoxelTypeId;
 use crate::world::data::{RayHit, WorldData};
 
@@ -146,6 +146,12 @@ pub struct EditDispatchResult {
 /// - `camera`, `cam_gxf`: the Camera3d entity's components.
 /// - `cursor_pos`: viewport-space cursor coord in logical pixels (same
 ///   value as `Window::cursor_position()` returns).
+/// - `gpu_pick`: streaming-v2 Phase 3f — the bounded per-pick GPU→CPU
+///   readback result (`GpuPickResult`). Under streaming the CPU mirror is
+///   empty over un-edited terrain so `ray_traversal` returns `None`; this
+///   function then falls back to the read-back G-buffer hit so the pick
+///   resolves over GPU-produced terrain. Non-streaming presets pass `None`
+///   (the CPU mirror is fully populated — the fallback is never consulted).
 /// - `lmb_pressed`, `lmb_just_pressed`: the two input states the
 ///   production system reads from `Res<ButtonInput<MouseButton>>`.
 /// - `time_delta_secs`: `Time::delta_secs()` from the production system;
@@ -163,6 +169,7 @@ pub fn pick_and_dispatch_brush(
     cam_gxf: &GlobalTransform,
     cursor_pos: Vec2,
     residency: Option<&Residency>,
+    gpu_pick: Option<&GpuPickResult>,
     lmb_pressed: bool,
     lmb_just_pressed: bool,
     time_delta_secs: f32,
@@ -170,7 +177,22 @@ pub fn pick_and_dispatch_brush(
     let Some(ray) = ray::screen_to_ray(camera, cam_gxf, cursor_pos) else {
         return EditDispatchResult::default();
     };
-    state.last_hover_hit = world_data.ray_traversal(ray.origin, ray.dir, residency);
+    // The CPU pick — the source of truth over edited terrain (the WRITE path
+    // lazily-grows the CPU mirror at exactly the offsets it touches) and the
+    // only path for non-streaming presets (where the mirror is fully
+    // populated).
+    let cpu_hit = world_data.ray_traversal(ray.origin, ray.dir, residency);
+    // streaming-v2 Phase 3f — bounded per-pick GPU readback fallback. Under
+    // streaming the CPU mirror is empty for un-edited GPU-produced terrain,
+    // so `cpu_hit` is `None` there; resolve from the read-back G-buffer
+    // pixel instead. The brush then fires at the resolved hit through the
+    // Phase-3e `streaming_chunk_index` WRITE path. Non-streaming runs never
+    // reach this branch — `cpu_hit` is always `Some` over their populated
+    // mirror, and they pass `gpu_pick = None` anyway.
+    state.last_hover_hit = match cpu_hit {
+        Some(hit) => Some(hit),
+        None => resolve_streaming_pick_from_gpu(cam_gxf, &ray, residency, gpu_pick),
+    };
 
     // LMB handling.
     if !lmb_pressed {
@@ -249,6 +271,44 @@ pub fn pick_and_dispatch_brush(
     }
 }
 
+/// streaming-v2 Phase 3f — resolve a mouse-pick hit from the bounded
+/// per-pick GPU→CPU readback when the CPU `ray_traversal` missed.
+///
+/// Only fires under streaming (`residency` present + window wider than 1).
+/// For non-streaming presets the CPU mirror is fully populated, so
+/// `ray_traversal` never misses real terrain and this fallback is dead;
+/// it returns `None` for them regardless of `gpu_pick`.
+///
+/// The reconstruction: the GPU first-hit pass measures `distanceRay` along
+/// the primary ray from the camera world position; the editor's cursor ray
+/// shares that direction. So `world_pos = camera_pos + ray.dir * distance`.
+/// The face normal is not carried in the bounded readback — picking only
+/// needs `world_pos` for the brush snap — so it is set to `-ray.dir`
+/// (toward the camera), a stable outward-ish default.
+fn resolve_streaming_pick_from_gpu(
+    cam_gxf: &GlobalTransform,
+    ray: &ray::Ray,
+    residency: Option<&Residency>,
+    gpu_pick: Option<&GpuPickResult>,
+) -> Option<RayHit> {
+    // Gate strictly on streaming — the GPU-readback fallback must never
+    // perturb the non-streaming pick path (it stays CPU-only, C#-faithful).
+    if !crate::streaming::is_streaming(residency) {
+        return None;
+    }
+    let hit = gpu_pick?.hit?;
+    let camera_pos = cam_gxf.translation();
+    let (world_pos, voxel_pos) =
+        crate::streaming::pick_world_pos(camera_pos, ray.dir, &hit);
+    Some(RayHit {
+        world_pos,
+        voxel_pos,
+        normal: -ray.dir,
+        voxel_type: VoxelTypeId(hit.voxel_type_raw),
+        distance: hit.distance,
+    })
+}
+
 /// `Update` system — the editor's per-frame entry point.
 ///
 /// Flow:
@@ -278,6 +338,12 @@ pub fn apply_edit_tool(
     // Threaded to `ray_traversal` + the brushes for the streaming
     // `streaming_chunk_index` page-table (port-as-is, OLD `streaming-edit-w2`).
     residency: Option<Res<Residency>>,
+    // streaming-v2 Phase 3f — the bounded per-pick GPU readback result +
+    // request. `StreamingPlugin` init's both unconditionally, so they are
+    // always present; `Option<…>` is defensive (the editor could be present
+    // without `StreamingPlugin` in a stripped test app).
+    gpu_pick_result: Option<Res<GpuPickResult>>,
+    mut gpu_pick_request: Option<ResMut<GpuPickRequest>>,
 ) {
     // Bail if any HUD interactive (tool button / swatch / slider) is engaged —
     // its own click-handler system mutates `EditorState`; the brush must not
@@ -302,6 +368,19 @@ pub fn apply_edit_tool(
         return;
     };
 
+    // streaming-v2 Phase 3f — publish the cursor pixel as the bounded-pick
+    // readback request so the render-world readback resolves the pixel under
+    // the cursor. The render G-buffer is indexed in physical pixels; the
+    // production cursor is in logical pixels. They coincide at scale-factor 1
+    // (the e2e harness + the default native window); a HiDPI scale factor is
+    // a known minor approximation — the request pixel is clamped into the
+    // viewport render-side regardless, and a cube/sphere brush radius absorbs
+    // a few-pixel offset. The readback is lag-tolerant: the result published
+    // a few frames later still reads close to the current cursor.
+    if let Some(req) = gpu_pick_request.as_mut() {
+        req.set_pixel(cursor_pos.as_uvec2());
+    }
+
     let lmb_pressed = mouse.pressed(MouseButton::Left);
     let lmb_just_pressed = mouse.just_pressed(MouseButton::Left);
     let _ = pick_and_dispatch_brush(
@@ -311,6 +390,7 @@ pub fn apply_edit_tool(
         cam_gxf,
         cursor_pos,
         residency.as_deref(),
+        gpu_pick_result.as_deref(),
         lmb_pressed,
         lmb_just_pressed,
         time.delta_secs(),

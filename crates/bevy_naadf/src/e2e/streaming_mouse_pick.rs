@@ -165,6 +165,7 @@ fn drive_mouse_pick(
     camera: &Camera,
     cam_gxf: &GlobalTransform,
     residency: Option<&crate::streaming::Residency>,
+    gpu_pick: Option<&crate::streaming::GpuPickResult>,
 ) {
     let cursor_pos = match camera.logical_viewport_size() {
         Some(size) => size * 0.5,
@@ -200,6 +201,7 @@ fn drive_mouse_pick(
         cam_gxf,
         cursor_pos,
         residency,
+        gpu_pick,
         true,  // lmb_pressed
         true,  // lmb_just_pressed
         0.0,   // time_delta_secs (just_pressed snaps, no lerp)
@@ -233,6 +235,15 @@ fn drive_mouse_pick(
 
 /// `Update` system — fires the synthetic-cursor mouse-pick exactly once
 /// when the driver enters `OasisApplyEdit` AND `streaming_mouse_pick_mode = true`.
+///
+/// streaming-v2 Phase 3f — every frame (regardless of driver phase) this
+/// system publishes the framebuffer-centre pixel into [`GpuPickRequest`] so
+/// the render-world bounded pick readback (`streaming::tick_pick_readback`)
+/// resolves that pixel during the 120-frame OasisWarmup. By the time the
+/// driver reaches `OasisApplyEdit` the [`GpuPickResult`] holds the
+/// centre-pixel G-buffer hit; `drive_mouse_pick` then passes it into
+/// `pick_and_dispatch_brush`, which falls back to it because the streaming
+/// CPU mirror is empty over un-edited terrain.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_mouse_pick_and_capture_result(
     args: Option<Res<crate::AppArgs>>,
@@ -241,6 +252,8 @@ pub fn apply_mouse_pick_and_capture_result(
     oasis: Option<Res<super::oasis_edit_visual::OasisEditVisualState>>,
     residency: Option<Res<crate::streaming::Residency>>,
     camera: Option<Single<(&Camera, &GlobalTransform), With<Camera3d>>>,
+    gpu_pick_result: Option<Res<crate::streaming::GpuPickResult>>,
+    mut gpu_pick_request: Option<ResMut<crate::streaming::GpuPickRequest>>,
 ) {
     let Some(args) = args else { return; };
     if !args.streaming_mouse_pick_mode {
@@ -248,6 +261,17 @@ pub fn apply_mouse_pick_and_capture_result(
     }
     let Some(state) = state else { return; };
     use super::driver::E2ePhase;
+
+    // (0) Every frame — publish the framebuffer-centre pixel as the bounded
+    //     pick readback request. Driving this during OasisWarmup lets the
+    //     render-world readback resolve the centre-pixel G-buffer hit before
+    //     the OasisApplyEdit mouse-pick consumes it.
+    if let (Some(req), Some(cam)) = (gpu_pick_request.as_mut(), camera.as_ref()) {
+        if let Some(size) = cam.0.physical_viewport_size() {
+            let centre = UVec2::new(size.x / 2, size.y / 2);
+            req.set_pixel(centre);
+        }
+    }
 
     // (1) Fire the mouse-pick exactly once at OasisApplyEdit.
     if matches!(state.phase, E2ePhase::OasisApplyEdit)
@@ -262,6 +286,7 @@ pub fn apply_mouse_pick_and_capture_result(
                 cam_ref,
                 cam_gxf_ref,
                 residency.as_deref(),
+                gpu_pick_result.as_deref(),
             );
             MOUSE_PICK_FIRED.store(true, Ordering::SeqCst);
         } else {
