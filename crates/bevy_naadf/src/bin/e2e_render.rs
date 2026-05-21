@@ -218,6 +218,21 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some(Gate::StreamingMultiEdit) => {
+            // streaming-edit-mousepaint orchestration **pivot phase**
+            // (`docs/orchestrate/streaming-edit-mousepaint/03-gate-
+            // hardening.md`) — hardened multi-edit gate. Structural
+            // PASS criterion (per pivot brief): the gate's Update system
+            // fired the edit sequence AND both PNGs landed on disk. NO
+            // numerical threshold this phase. The user eyeballs the PNGs.
+            match bevy_naadf::e2e::streaming_multi_edit::assert_streaming_multi_edit() {
+                Ok(report) => eprintln!("streaming-multi-edit gate PASS: {report}"),
+                Err(msg) => {
+                    eprintln!("streaming-multi-edit gate FAILED: {msg}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
         _ => {}
     }
 

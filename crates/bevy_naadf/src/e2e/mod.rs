@@ -36,6 +36,7 @@ pub mod streaming_cold_start;
 pub mod streaming_edit;
 pub mod streaming_framebuffer_diff;
 pub mod streaming_mouse_pick;
+pub mod streaming_multi_edit;
 pub mod streaming_taa_shift_noise;
 pub mod vox_e2e;
 pub mod streaming_window;
@@ -417,6 +418,25 @@ pub fn add_e2e_systems(app: &mut App) {
         .add_systems(
             Update,
             streaming_mouse_pick::apply_mouse_pick_and_capture_result
+                .after(streaming_window::pin_streaming_window_camera)
+                .before(crate::camera::sync_position_split),
+        )
+        // streaming-edit-mousepaint orchestration **pivot phase**
+        // (`docs/orchestrate/streaming-edit-mousepaint/03-gate-hardening.md`) —
+        // hardened multi-edit gate. Inherits the streaming-edit walkback +
+        // birdseye pre-warm (via `apply_streaming_multi_edit_defaults` calling
+        // through to `apply_streaming_edit_defaults`), but at OasisApplyEdit
+        // fires a SEQUENCE of brushes (erase-cube → 3× sphere → 3× cube)
+        // through direct `editor::tools::{cube_brush,sphere_brush}` calls
+        // INSTEAD OF `streaming-edit`'s single direct `cube_brush` call.
+        // Inactive on non-streaming-multi-edit gates (early-returns on the
+        // mode flag). Same ordering shape as the streaming-mouse-pick gate
+        // above (mirrors `streaming_edit::apply_brush_and_request_post_
+        // snapshot`'s `.after(streaming_window::pin_streaming_window_camera)`
+        // → `.before(sync_position_split)` chain).
+        .add_systems(
+            Update,
+            streaming_multi_edit::apply_multi_edit_and_capture
                 .after(streaming_window::pin_streaming_window_camera)
                 .before(crate::camera::sync_position_split),
         )

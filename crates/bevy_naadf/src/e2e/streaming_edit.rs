@@ -683,7 +683,19 @@ pub fn streaming_edit_pre_warm_driver(
     residency: Option<Res<crate::streaming::Residency>>,
 ) {
     let Some(args) = args else { return; };
-    if !args.streaming_edit_mode {
+    // Pre-warm runs whenever any gate that consumes the walkback+birdseye
+    // setup is active. The streaming-mouse-pick and streaming-multi-edit
+    // gates both layer their defaults on top of streaming-edit (via
+    // `apply_streaming_edit_defaults`) BUT set `streaming_edit_mode = false`
+    // and their own mode flag, so the early-return needs to accept all
+    // three. (`streaming_edit_mode || streaming_mouse_pick_mode ||
+    // streaming_multi_edit_mode` is the canonical "inherits-walkback"
+    // predicate — keep it in sync with `apply_streaming_*_defaults` if a
+    // future gate is added.)
+    if !args.streaming_edit_mode
+        && !args.streaming_mouse_pick_mode
+        && !args.streaming_multi_edit_mode
+    {
         return;
     }
     if PRE_WARM_DONE.load(Ordering::SeqCst) {
@@ -966,7 +978,12 @@ pub fn pin_streaming_edit_birdseye(
     mut camera: Single<&mut Transform, With<Camera3d>>,
 ) {
     let Some(args) = args else { return; };
-    if !args.streaming_edit_mode {
+    // Mirror of the walkback pre-warm driver's "inherits-walkback" predicate
+    // — keep these two early-returns in sync.
+    if !args.streaming_edit_mode
+        && !args.streaming_mouse_pick_mode
+        && !args.streaming_multi_edit_mode
+    {
         return;
     }
     if !PRE_WARM_BIRDSEYE_POSED.load(Ordering::SeqCst) {

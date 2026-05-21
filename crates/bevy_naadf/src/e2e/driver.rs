@@ -560,6 +560,18 @@ pub fn e2e_driver(
     let streaming_mouse_pick_mode = app_args
         .as_deref()
         .is_some_and(|a| a.streaming_mouse_pick_mode);
+    // streaming-edit-mousepaint orchestration **pivot phase**
+    // (`docs/orchestrate/streaming-edit-mousepaint/03-gate-hardening.md`) —
+    // hardened multi-edit gate. Routes into the OasisWarmup state machine via
+    // streaming_edit's walkback pre-warm (the multi-edit gate's defaults
+    // overlay calls `apply_streaming_edit_defaults` first). The Apply phase
+    // skips both the streaming-edit gate's direct brush call AND the
+    // mouse-pick gate's synthetic-cursor call; the actual brush sequence is
+    // fired by the gate's own `apply_multi_edit_and_capture` Update system
+    // (which observes OasisApplyEdit on this same tick).
+    let streaming_multi_edit_mode = app_args
+        .as_deref()
+        .is_some_and(|a| a.streaming_multi_edit_mode);
     // taa-hash-world-identity Phase O — layered on streaming_window_mode;
     // routed in here so the driver enters the OasisWarmup state machine and
     // (critically) so the streaming-window walk fires (which is what triggers
@@ -571,6 +583,7 @@ pub fn e2e_driver(
         || noise_static_mode || streaming_cold_start_mode
         || streaming_edit_mode
         || streaming_mouse_pick_mode
+        || streaming_multi_edit_mode
         || streaming_taa_shift_noise_mode)
         && state.phase == E2ePhase::Warmup
         && state.phase_ticks == 0
@@ -988,7 +1001,20 @@ pub fn e2e_driver(
             // top-level state machine.
             let warmup_ok =
                 state.phase_ticks >= super::oasis_edit_visual::OASIS_WARMUP_FRAMES;
-            let pre_warm_ok = if streaming_edit_mode {
+            // streaming-edit's pre-warm cycle drives the walkback + birdseye
+            // pose. Both `streaming_mouse_pick_mode` and
+            // `streaming_multi_edit_mode` layer on top of streaming-edit's
+            // defaults (and therefore inherit the walkback driver via
+            // `apply_streaming_edit_defaults`); they all need the same
+            // pre-warm-complete gate before the pre-edit capture fires.
+            // (Note `streaming_edit::pre_warm_done` reads a static latch the
+            // pre-warm driver sets when Stage I settles; the latch is
+            // independent of `streaming_edit_mode` so all three modes
+            // observe the same state.)
+            let pre_warm_ok = if streaming_edit_mode
+                || streaming_mouse_pick_mode
+                || streaming_multi_edit_mode
+            {
                 super::streaming_edit::pre_warm_done()
             } else {
                 true
@@ -1129,6 +1155,18 @@ pub fn e2e_driver(
                     // `apply_mouse_pick_and_capture_result` Update
                     // system (`streaming_mouse_pick.rs`) which observes
                     // OasisApplyEdit on this same tick.
+                    let _ = &mut wd;
+                } else if streaming_multi_edit_mode {
+                    // streaming-edit-mousepaint orchestration **pivot phase**
+                    // (`docs/orchestrate/streaming-edit-mousepaint/03-gate-
+                    // hardening.md`) — hardened multi-edit gate. Same "no
+                    // walk; static camera" semantics as the two siblings
+                    // above. The brush sequence (erase-cube → 3× sphere →
+                    // 3× cube) is fired by the gate's own
+                    // `apply_multi_edit_and_capture` Update system
+                    // (`streaming_multi_edit.rs`) which observes
+                    // OasisApplyEdit on this same tick; the driver just
+                    // transitions the phase.
                     let _ = &mut wd;
                 } else if streaming_window_mode {
                     // streaming-world Phase 2 — instead of applying a brush
@@ -1342,6 +1380,26 @@ pub fn e2e_driver(
                                      assertions run post-App."
                                 );
                             })
+                    } else if streaming_multi_edit_mode {
+                        // streaming-edit-mousepaint orchestration **pivot
+                        // phase** (`docs/orchestrate/streaming-edit-mousepaint/
+                        // 03-gate-hardening.md`) — hardened multi-edit gate.
+                        // Same in-App deferred pattern as the two siblings
+                        // above: the App exits Success here so the post-App
+                        // `assert_streaming_multi_edit` (in
+                        // `bin/e2e_render.rs`'s `Some(Gate::StreamingMultiEdit)`
+                        // arm) runs. The diagnostic PNGs land for user
+                        // visual verification regardless of post-App
+                        // PASS/FAIL (the brief's "i eyeball it" criterion).
+                        let _ = (&a, &b);
+                        Ok(())
+                            .map(|()| {
+                                println!(
+                                    "e2e_render --streaming-multi-edit: in-App assertion deferred — \
+                                     initial/final framebuffer captures saved; structural pass/fail \
+                                     runs post-App."
+                                );
+                            })
                     } else if streaming_window_mode {
                         // streaming-world Phase 2 — compute the residency-
                         // origin shift in X (Pose A snapshot vs current).
@@ -1447,6 +1505,20 @@ pub fn e2e_driver(
                              (no camera walk); pre/post framebuffer captures + \
                              mouse-pick result stashed; analytical + framebuffer \
                              assertions run next.",
+                            super::oasis_edit_visual::OASIS_WARMUP_FRAMES,
+                            super::oasis_edit_visual::OASIS_POST_EDIT_WAIT_FRAMES,
+                        );
+                    } else if streaming_multi_edit_mode {
+                        // streaming-edit-mousepaint **pivot phase** —
+                        // hardened multi-edit gate. Same Success-exit shape
+                        // as the siblings above; real PASS/FAIL runs
+                        // post-App.
+                        println!(
+                            "e2e_render: streaming-multi-edit in-App phase complete — \
+                             {} warmup + {} post-edit wait frames at BIRDSEYE POSE \
+                             (camera looking DOWN at spawn after walkback); \
+                             initial/final framebuffer captures saved; structural \
+                             pass/fail runs next (diagnostic only — user eyeballs PNGs).",
                             super::oasis_edit_visual::OASIS_WARMUP_FRAMES,
                             super::oasis_edit_visual::OASIS_POST_EDIT_WAIT_FRAMES,
                         );

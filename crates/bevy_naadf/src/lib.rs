@@ -556,6 +556,23 @@ pub struct AppArgs {
     /// with `streaming_edit_mode` (both gates use the same brush
     /// dispatcher slot at `OasisApplyEdit`).
     pub streaming_mouse_pick_mode: bool,
+    /// streaming-edit-mousepaint orchestration **pivot phase**
+    /// (`docs/orchestrate/streaming-edit-mousepaint/03-gate-hardening.md`) —
+    /// runs the `--gate streaming-multi-edit` hardened e2e gate. Layered on
+    /// top of `streaming-edit`'s walkback + birdseye pre-warm setup (so the
+    /// camera lands at a known birdseye pose looking DOWN at the spawn-area
+    /// terrain with cold-started residency). At `OasisApplyEdit` the gate's
+    /// Update system fires a MULTI-EDIT sequence per the user's spec:
+    /// (a) erase-cube radius 24 at spawn, (b) 3× place-sphere radius 10 at
+    /// offsets, (c) 3× place-cube radius 10 at further offsets. Captures
+    /// initial + final framebuffers; the user visually eyeballs them. No
+    /// numerical pass/fail threshold this phase — the captures are
+    /// diagnostic for the manual-QA-reported "partial imprint + neighbor
+    /// chunk damage" symptom. See `crate::e2e::streaming_multi_edit`.
+    /// Mutually exclusive with `streaming_edit_mode` and
+    /// `streaming_mouse_pick_mode` (all three share the OasisApplyEdit
+    /// brush dispatcher slot).
+    pub streaming_multi_edit_mode: bool,
     /// taa-hash-world-identity Phase O
     /// (`docs/orchestrate/taa-hash-world-identity/02-design.md` § "Design — new
     /// e2e gate streaming-taa-shift-noise") — runs the
@@ -659,6 +676,7 @@ impl Default for AppArgs {
             streaming_cold_start_mode: false,
             streaming_edit_mode: false,
             streaming_mouse_pick_mode: false,
+            streaming_multi_edit_mode: false,
             streaming_taa_shift_noise_mode: false,
             streaming_framebuffer_static_phase: false,
             streaming_framebuffer_streaming_phase: false,
