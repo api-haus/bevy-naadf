@@ -5,11 +5,17 @@
 //! lifecycle against the production `WorldGpu` buffers. Gated by
 //! `ConstructionGpu::gpu_producer_has_run`.
 //!
-//! Three-way branch ladder (see body):
-//!   (a) `ModelDataRender` present → per-segment W5 chain (the C#
-//!       `WorldData.GenerateWorld` loop).
-//!   (b) `world_data_meta.dense_voxel_types` non-empty → chunk-calc-only.
-//!   (c) else → CPU upload fallback (early-return).
+//! Four-way branch ladder (see body):
+//!   (a0) streaming-v2 Phase 3c-tail-B — `streaming_extract.streaming_mode_active`
+//!        → per-frame per-admission `noise_terrain → chunk_calc → voxel_bounds
+//!        → block_bounds → submit + ack push` chain (the
+//!        `streaming-world Phase 2` branch ported from OLD `mod.rs:3121-3729`).
+//!        Bypasses the one-shot `gpu_producer_has_run` gate; runs every frame
+//!        any admissions are pending.
+//!   (a)  `ModelDataRender` present → per-segment W5 chain (the C#
+//!        `WorldData.GenerateWorld` loop).
+//!   (b)  `world_data_meta.dense_voxel_types` non-empty → chunk-calc-only.
+//!   (c)  else → CPU upload fallback (early-return).
 
 use bevy::prelude::*;
 use bevy::render::render_resource::{CommandEncoderDescriptor, PipelineCache};
@@ -66,13 +72,28 @@ pub fn naadf_gpu_producer_node(
     // `.vox` file was loaded into the fixed world via
     // `install_vox_in_fixed_world` (W5.1).
     model_data: Option<Res<crate::render::extract::ModelDataRender>>,
+    // streaming-v2 Phase 3c-tail-B — drives the (a0) streaming branch below.
+    // When `streaming_mode_active = true`, the producer pops per-frame
+    // admissions and dispatches the noise_terrain → chunk_calc → bounds
+    // ladder per slot. Mirrors OLD `mod.rs:2880`'s `streaming_extract`
+    // param. The non-streaming W5 + dense ladder stays byte-identical for
+    // `GridPreset::Default` + `GridPreset::Vox`.
+    streaming_extract: Option<Res<crate::streaming::StreamingExtractRender>>,
 ) {
     let Some(config) = construction_config else { return; };
     if !config.gpu_construction_enabled {
         return;
     }
     let Some(mut gpu) = construction_gpu else { return; };
-    if gpu.gpu_producer_has_run {
+    // streaming-v2 Phase 3c-tail-B — the streaming preset bypasses the once-
+    // at-startup gate (its dispatch runs every frame any admission/eviction
+    // happens). Non-streaming branches preserve the gate exactly as before.
+    // Mirrors OLD `mod.rs:2891-2906`.
+    let streaming_mode_active = streaming_extract
+        .as_deref()
+        .map(|s| s.streaming_mode_active)
+        .unwrap_or(false);
+    if !streaming_mode_active && gpu.gpu_producer_has_run {
         return;
     }
     let Some(pipelines) = pipelines else { return; };
@@ -94,17 +115,307 @@ pub fn naadf_gpu_producer_node(
         return;
     };
 
-    // vox-gpu-rewrite W5.3 — three-way producer gate ladder
-    // (`docs/orchestrate/vox-gpu-rewrite/02-design.md` § "Three-way producer
-    // gate ordering"):
-    //   (a) `ModelDataRender` present + W5 deps ready → per-segment generator
-    //       + chunk_calc dispatch chain (the C# `WorldData.GenerateWorld` loop
-    //       at `WorldData.cs:120-156`).
-    //   (b) else `world_data_meta` has `dense_voxel_types` non-empty → the
-    //       existing chunk-calc-only branch (CPU-built segment_voxel_buffer
-    //       drives the chunk_calc chain; the default-scene path).
-    //   (c) else → CPU upload fallback (early-return; the renderer reads the
-    //       pre-built CPU mirror via `prepare_world_gpu`).
+    // vox-gpu-rewrite W5.3 — producer gate ladder (extended in streaming-v2
+    // Phase 3c-tail-B with a fourth branch (a0) before the W5 branch):
+    //   (a0) `streaming_mode_active = true` → per-frame admission-driven
+    //        noise_terrain + chunk_calc + bounds dispatch (per-frame, NOT
+    //        once-at-startup). Inverts the W5 gate per OLD
+    //        `docs/orchestrate/streaming-world/02b-design-plan-b.md` § G.
+    //   (a)  `ModelDataRender` present + W5 deps ready → per-segment generator
+    //        + chunk_calc dispatch chain (the C# `WorldData.GenerateWorld` loop
+    //        at `WorldData.cs:120-156`).
+    //   (b)  else `world_data_meta` has `dense_voxel_types` non-empty → the
+    //        existing chunk-calc-only branch (CPU-built segment_voxel_buffer
+    //        drives the chunk_calc chain; the default-scene path).
+    //   (c)  else → CPU upload fallback (early-return; the renderer reads the
+    //        pre-built CPU mirror via `prepare_world_gpu`).
+    if streaming_mode_active {
+        // === (a0) streaming-v2 Phase 3c-tail-B branch =======================
+        //
+        // Ported from OLD `mod.rs:3121-3729` (`feat/streaming-world` branch's
+        // `naadf_gpu_producer_node` streaming-active arm). Per-frame
+        // admission loop:
+        //   1. For each admission popped from `PENDING_ADMISSIONS` (capped at
+        //      `--max-segments-per-frame`):
+        //      - Rewrite `noise_terrain_params_buffer` with the segment's
+        //        world origin + the FnlState + sea_level + amplitude.
+        //      - Rewrite `bounds_params_buffer` with the segment's
+        //        chunk_offset + per-segment scoped `dispatch_offset` (Q1
+        //        decision — see impl log § 7).
+        //      - On a fresh per-segment encoder, dispatch noise_terrain →
+        //        chunk_calc.calc_block_from_raw_data → submit. Then a second
+        //        fresh per-segment encoder runs voxel_bounds + block_bounds
+        //        per Q1 (NEW `dispatch_offset` semantics differ between the
+        //        two — voxel_bounds takes block-unit offset, block_bounds
+        //        takes chunk-unit offset, see impl log § 7).
+        //      - Push `(slot, generation)` to `PENDING_DISPATCHED_ONCE_SLOTS`
+        //        after each submit lands so next-frame's
+        //        `apply_dispatch_acks` can drain it into
+        //        `Residency::dispatched_once` (the load-bearing residency
+        //        filter at `residency.rs:502`).
+        //
+        // Deferred from OLD branch (faithful-port-rule):
+        //   - W3 regime-1 re-seed (OLD `:3559-3727`) — gated on
+        //     `PHASE_2_11_ENABLE_STREAMING_W3 = 1` env var (default OFF on
+        //     OLD); not ported here per brief § "Defer the W3 regime-1
+        //     re-seed".
+        //   - Static-preset one-shot branch (OLD `:2940-3118`) — separate
+        //     concern; not in this dispatch's scope.
+        let Some(streaming_extract) = streaming_extract.as_deref() else {
+            return;
+        };
+        let Some(p_noise_id) = gpu.noise_terrain_pipeline else {
+            return;
+        };
+        let Some(p_noise) = pipeline_cache.get_compute_pipeline(p_noise_id) else {
+            return;
+        };
+        let Some(noise_bg) =
+            construction_bind_groups.construction_noise_terrain.as_ref()
+        else {
+            return;
+        };
+        let Some(noise_params_buf) = gpu.noise_terrain_params_buffer.as_ref() else {
+            return;
+        };
+        let Some(bounds_params_buf) = gpu.bounds_params_buffer.as_ref() else {
+            return;
+        };
+
+        // farlands-precision Phase 12 — pop up to `cap` admissions from the
+        // cross-world `PENDING_ADMISSIONS` queue. The pop helper performs
+        // window-bounds / indirection-match / generation-match revalidation
+        // against this frame's extract mirrors, dropping any stale entries.
+        // OLD `mod.rs:3204-3216`.
+        let cap = streaming_extract.max_segments_per_frame as usize;
+        let admissions: Vec<(
+            crate::streaming::WorldSegmentPos,
+            crate::streaming::SlotIndex,
+            u32,
+        )> = crate::streaming::pop_admissions_batch_generation_validated(
+            cap,
+            &streaming_extract.window_indirection,
+            &streaming_extract.window_generations,
+            streaming_extract.window_origin,
+            [
+                crate::WORLD_SIZE_IN_SEGMENTS.x,
+                crate::WORLD_SIZE_IN_SEGMENTS.y,
+                crate::WORLD_SIZE_IN_SEGMENTS.z,
+            ],
+        );
+        let evictions = &streaming_extract.evictions_this_frame;
+
+        // Per-segment chunk extent — same shape as the W5 producer
+        // (`SEGMENT_CHUNKS = 16`).
+        let segment_chunks: u32 = crate::WORLD_GEN_SEGMENT_SIZE_IN_GROUPS * 4;
+        let group_size_in_chunks = [segment_chunks, segment_chunks, segment_chunks];
+        // Chunks-per-segment / blocks-per-segment counts. CHUNKS_PER_SEGMENT
+        // = 16³ = 4096 — verified against OLD `mod.rs:3440`. Each chunk has
+        // `BLOCKS_PER_CHUNK = 64` blocks → BLOCKS_PER_SEGMENT = 262_144.
+        const CHUNKS_PER_SEGMENT: u32 = 4096;
+        const BLOCKS_PER_SEGMENT: u32 = CHUNKS_PER_SEGMENT * crate::BLOCKS_PER_CHUNK;
+
+        let mut segments_dispatched: u32 = 0;
+        for (world_seg, slot, slot_gen) in admissions.iter() {
+            // World origin in voxels — `WorldSegmentPos.0 * SEGMENT_VOXELS`.
+            let seg_origin_v = world_seg.0 * crate::streaming::SEGMENT_VOXELS;
+
+            // streaming-world Phase 2.6 — recover window-local position from
+            // `world_seg - origin`. OLD `mod.rs:3290-3298`.
+            let origin = streaming_extract.window_origin;
+            let local_x = world_seg.0.x - origin.x;
+            let local_y = world_seg.0.y - origin.y;
+            let local_z = world_seg.0.z - origin.z;
+            let group_offset_in_chunks = [
+                local_x.max(0) as u32 * segment_chunks,
+                local_y.max(0) as u32 * segment_chunks,
+                local_z.max(0) as u32 * segment_chunks,
+            ];
+
+            // Build the noise_terrain params (96 B uniform, rewritten per
+            // segment via RenderQueue::write_buffer).
+            let noise_params = crate::streaming::build_noise_terrain_params(
+                seg_origin_v,
+                streaming_extract,
+                segment_chunks,
+            );
+            render_queue.write_buffer(
+                noise_params_buf,
+                0,
+                bytemuck::bytes_of(&noise_params),
+            );
+
+            // ── Encoder 1: noise_terrain → chunk_calc → block_bounds ────────
+            //
+            // chunk_calc reads `params.chunk_offset` (vec3) to scope its
+            // segment_voxel_buffer reads + WorldGpu writes to the slot's
+            // chunk range. block_bounds reads `params.dispatch_offset` (u32,
+            // chunk-unit) to scope its workgroup-derived `chunk_index`.
+            //
+            // Q1 decision (impl log § 7): NEW's `dispatch_offset` is
+            // chunk-unit for block_bounds and block-unit for voxel_bounds.
+            // We write the params buffer with the chunk-unit offset
+            // (`slot.0 * CHUNKS_PER_SEGMENT`) for Encoder 1, which is what
+            // block_bounds expects. chunk_calc ignores dispatch_offset
+            // (verified at `assets/shaders/chunk_calc.wgsl` — only the
+            // bounds-chain entry points read it).
+            let bound_group_count = bounds_calc::bound_group_count_of([
+                crate::WORLD_SIZE_IN_CHUNKS.x,
+                crate::WORLD_SIZE_IN_CHUNKS.y,
+                crate::WORLD_SIZE_IN_CHUNKS.z,
+            ]);
+            let block_bounds_chunk_offset: u32 = slot.0 * CHUNKS_PER_SEGMENT;
+            let construction_params_e1 = crate::render::gpu_types::GpuConstructionParams {
+                size_in_chunks: [
+                    crate::WORLD_SIZE_IN_CHUNKS.x,
+                    crate::WORLD_SIZE_IN_CHUNKS.y,
+                    crate::WORLD_SIZE_IN_CHUNKS.z,
+                ],
+                _pad0: 0,
+                group_size_in_groups: bounds_calc::group_size_in_groups_of([
+                    crate::WORLD_SIZE_IN_CHUNKS.x,
+                    crate::WORLD_SIZE_IN_CHUNKS.y,
+                    crate::WORLD_SIZE_IN_CHUNKS.z,
+                ]),
+                _pad1: 0,
+                bound_group_queue_max_size: bound_group_count.max(1),
+                hash_map_size: config.initial_hash_map_size,
+                segment_size_in_chunks: segment_chunks,
+                max_group_bound_dispatch: config.max_group_bound_dispatch,
+                chunk_offset: group_offset_in_chunks,
+                // chunk-unit offset for block_bounds — see Q1 decision.
+                dispatch_offset: block_bounds_chunk_offset,
+                frame_index: 0,
+                changed_chunk_count: 0,
+                changed_block_count: 0,
+                changed_voxel_count: 0,
+            };
+            render_queue.write_buffer(
+                bounds_params_buf,
+                0,
+                bytemuck::bytes_of(&construction_params_e1),
+            );
+
+            // Per-segment encoder (W5.3-fix Stage 1 ordering discipline):
+            // `wgpu::Queue::write_buffer` schedules writes BEFORE the next
+            // submit; a fresh per-segment encoder + submit ensures each
+            // segment's params are visible to ITS OWN dispatches.
+            let mut seg_encoder_e1 = render_device.create_command_encoder(
+                &CommandEncoderDescriptor {
+                    label: Some("naadf_streaming_segment_encoder_e1"),
+                },
+            );
+            // (a) Dispatch noise_terrain — writes `segment_voxel_buffer`.
+            {
+                let mut pass = seg_encoder_e1.begin_compute_pass(
+                    &bevy::render::render_resource::ComputePassDescriptor {
+                        label: Some("naadf_streaming_noise_terrain_pass"),
+                        timestamp_writes: None,
+                    },
+                );
+                pass.set_pipeline(p_noise);
+                pass.set_bind_group(0, noise_bg, &[]);
+                pass.dispatch_workgroups(
+                    group_size_in_chunks[0],
+                    group_size_in_chunks[1],
+                    group_size_in_chunks[2],
+                );
+            }
+            // (b) Dispatch chunk_calc.calc_block_from_raw_data — writes
+            //     WorldGpu.{chunks,blocks,voxels}. Same encoder — wgpu
+            //     auto-inserts the STORAGE→STORAGE barrier.
+            chunk_calc::dispatch_calc_block_from_raw_data_world_sized(
+                &mut seg_encoder_e1,
+                p_calc,
+                world_bg,
+                group_size_in_chunks,
+            );
+            // (c) Dispatch block_bounds — per-segment, scoped via
+            //     `dispatch_offset = slot.0 * CHUNKS_PER_SEGMENT` (chunk-unit).
+            //     4096 workgroups per segment.
+            chunk_calc::dispatch_compute_block_bounds(
+                &mut seg_encoder_e1,
+                p_block,
+                world_bg,
+                CHUNKS_PER_SEGMENT,
+            );
+            render_queue.submit([seg_encoder_e1.finish()]);
+
+            // ── Encoder 2: voxel_bounds with block-unit dispatch_offset ─────
+            //
+            // Q1 decision (impl log § 7): NEW's voxel_bounds shader reads
+            // `dispatch_offset` as **block-unit** (each workgroup = one
+            // block; `block_index = dispatch_offset + flat_workgroup_id`,
+            // then `voxel_index = block_index * CELL_CHILDREN`). To scope
+            // the dispatch to the slot's BLOCKS_PER_SEGMENT = 262_144
+            // blocks, we set `dispatch_offset = slot.0 * BLOCKS_PER_SEGMENT`.
+            //
+            // Q2 decision (impl log § 7): 262_144 workgroups per segment is
+            // ~32× more than OLD's 8_192 (under OLD's R26 Option E
+            // MIXED_BLOCKS_PER_CHUNK_BUDGETED=2 budget). NEW branch's R26
+            // base values (VOXEL_U32S_PER_CHUNK_BUDGETED=2048) give
+            // MIXED_BLOCKS_PER_CHUNK_BUDGETED=64 — every block is mixed.
+            // Accepted per Q2 (a): per-segment cost is bounded by 4
+            // admissions/frame × 1.05M workgroups/frame; cold-start at 128
+            // frames is the dominant burn (~134M total workgroups, on par
+            // with the W5 post-loop bounds-chain dispatch).
+            let voxel_bounds_block_offset: u32 = slot.0 * BLOCKS_PER_SEGMENT;
+            let construction_params_e2 = crate::render::gpu_types::GpuConstructionParams {
+                dispatch_offset: voxel_bounds_block_offset,
+                ..construction_params_e1
+            };
+            render_queue.write_buffer(
+                bounds_params_buf,
+                0,
+                bytemuck::bytes_of(&construction_params_e2),
+            );
+            let mut seg_encoder_e2 = render_device.create_command_encoder(
+                &CommandEncoderDescriptor {
+                    label: Some("naadf_streaming_segment_encoder_e2"),
+                },
+            );
+            // (d) Dispatch voxel_bounds — per-segment, scoped via
+            //     `dispatch_offset = slot.0 * BLOCKS_PER_SEGMENT`
+            //     (block-unit). 262_144 workgroups per segment.
+            chunk_calc::dispatch_compute_voxel_bounds(
+                &mut seg_encoder_e2,
+                p_voxel,
+                world_bg,
+                BLOCKS_PER_SEGMENT,
+            );
+            render_queue.submit([seg_encoder_e2.finish()]);
+
+            // streaming-world Phase 2.13 MUST-1 + farlands-precision Phase 10
+            // — push `(slot, generation)` onto the cross-world ACK
+            // accumulator AFTER `render_queue.submit` lands. All early-
+            // return guards above have been cleared by this point.
+            // Next-frame's main-world `apply_dispatch_acks` (PreUpdate,
+            // `.before(residency_driver)`) drains the accumulator into
+            // `Residency::dispatched_once` so the residency filter at
+            // `residency.rs:502` correctly excludes the slot from re-pick.
+            // OLD `mod.rs:3478`.
+            crate::streaming::push_dispatched_once_ack(*slot, *slot_gen);
+            segments_dispatched += 1;
+        }
+
+        if segments_dispatched > 0 {
+            debug!(
+                "streaming-v2 Phase 3c-tail-B: dispatched {} segment(s) this \
+                 frame ({} evictions); per-segment bounds chain dispatched \
+                 inline (each segment scoped via dispatch_offset — chunk-unit \
+                 for block_bounds, block-unit for voxel_bounds).",
+                segments_dispatched,
+                evictions.len(),
+            );
+        }
+        // streaming-v2 Phase 3c-tail-B — W3 regime-1 re-seed BLOCK
+        // (OLD `:3559-3727`) deferred per brief. The OLD branch's gate is
+        // `PHASE_2_11_ENABLE_STREAMING_W3 = 1` env var, defaulting OFF.
+        // Faithful-port-rule: NEW matches OLD default-OFF; not ported.
+
+        return;
+    }
+
     if let Some(model_data) = model_data.as_deref() {
         // === (a) W5 branch — per-segment generator + chunk_calc =============
         //

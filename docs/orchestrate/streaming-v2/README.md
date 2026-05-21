@@ -53,7 +53,7 @@ Reapply the streaming voxel functionality from old `feat/streaming-world` onto r
 - [x] Phase 3c-substrate — READ-path widening + brush plumbing + mouse-pick gate (substrate) (`pick_and_dispatch_brush` extraction, Option<&Residency>+Option<&WorldDataSnapshot> threading, populate_slot/evict_slot/read_chunk API, StreamingMousePickGate, OasisAssert mode-gated dispatch — 3b debt 1 partial resolution) — `04-impl-3c.md`, committed at `b81892d`. 270/270 tests, mouse-pick gate FAILS pre-fix with deterministic signal across 3 runs (correct behavior — gate detecting the absent snapshot population).
 - [x] Phase 3c-tail blocked-diagnostic — smell-driven escape identified noise_terrain pipeline infrastructure gap; recommended 3-way split — `04-impl-3c-tail.md`, committed at `50663ee`. No source edits.
 - [x] Phase 3c-tail-A — noise_terrain pipeline infrastructure (NaadfPipelines + ConstructionGpu + ConstructionBindGroups fields, prepare_construction alloc block, MIXED_BLOCKS_PER_CHUNK_BUDGETED constant) — `04-impl-3c-tail-A.md`, committed at `556c3fb`. 270/270 tests, baseline bit-identical, streaming-window end-to-end with `dispatched_once=0` as expected.
-- [ ] Phase 3c-tail-B — GPU producer streaming-admission arm (~400-500 LOC in `producer.rs`; consult `04-impl-3c-tail.md` § 4.2; note MIXED_BLOCKS_PER_CHUNK_BUDGETED=64 vs OLD's 2 = 32× workgroup multiplier flagged at 3c-tail-A)
+- [x] Phase 3c-tail-B — GPU producer streaming-admission arm (+328 / -17 LOC in `producer.rs`; Q1 dispatch_offset cross-shader semantic + Q2 32× workgroup multiplier accept-the-cost decisions documented in `04-impl-3c-tail-B.md` § 7) — committed at `<TBD by orchestrator commit>`. 270/270 tests, baseline bit-identical, streaming-window `dispatched_once > 0` across 3 runs (141 / 179 / 171 at f=150), streaming-mouse-pick still FAILs deterministically (snapshot empty — 3c-tail-C's job).
 - [ ] Phase 3c-tail-C — per-admission GPU→CPU readback + StreamingPlugin wiring (~350-450 LOC; consult `04-impl-3c-tail.md` § 4.3; **acceptance criterion: streaming-mouse-pick gate flips to PASS across ≥3 runs**)
 - [ ] Phase 3d — WRITE-path semantics under Option B (`build_chunk_edit_window_from_world` snapshot consultation, `set_voxels_batch` streaming branch, remaining e2e gates: streaming_edit + streaming_multi_edit + streaming_aadf_parity) — consult `03-write-path-design.md` § 10 + § 11
 - [ ] Phase 4 — regression sweep (`05-regression.md`)
@@ -62,9 +62,9 @@ Reapply the streaming voxel functionality from old `feat/streaming-world` onto r
 
 ## Current state for handoff
 
-**HEAD `556c3fb` on `feat/streaming-v2`.** All tests + baseline gate passing. Streaming preset cold-starts cleanly + walks the residency window. Mouse-pick gate currently FAILS deterministically — flipping it to PASS is 3c-tail-C's acceptance criterion (requires 3c-tail-B producer arm landing first).
+**HEAD (pre-checkpoint) on `feat/streaming-v2`.** 3c-tail-B producer arm landed (+328 LOC in `producer.rs`). All tests + baseline gate passing. Streaming preset cold-starts cleanly + walks the residency window + the producer arm fires per-admission (`dispatched_once` ramps deterministically). Mouse-pick gate still FAILS deterministically because the snapshot remains empty — flipping it to PASS is 3c-tail-C's acceptance criterion (per-admission GPU→CPU readback wiring).
 
-Next dispatch: 3c-tail-B. Brief spec already documented in `04-impl-3c-tail.md` § 4.2 — port from OLD `crates/bevy_naadf/src/render/construction/mod.rs:3121-3729` (`naadf_gpu_producer_node` streaming arm).
+Next dispatch: 3c-tail-C. Brief spec already documented in `04-impl-3c-tail.md` § 4.3 — extend `render/construction/readback.rs` with a per-admission state machine + wire into `StreamingPlugin::build`'s `ExtractSchedule`. Pre-load items flagged for 3c-tail-C's brief author in `04-impl-3c-tail-B.md` § 9 S8 (`BLOCKED_PER_SEGMENT` SSoT lifting + 2-submit-per-admission completion observation).
 
 ## Sequenced scope
 
