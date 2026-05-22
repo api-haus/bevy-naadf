@@ -816,7 +816,41 @@ fn process_pending_admissions(residency: &mut Residency) {
             (slot, w, dsq)
         })
         .collect();
-    candidates.sort_by_key(|c| c.2);
+    // streaming-v2 Phase 3i (H4 fix) — DETERMINISTIC candidate ordering.
+    //
+    // `iter_bound()` iterates `WindowedSlotMap::world_to_slot`, a `HashMap`
+    // (`windowed_slot_map.rs:133`) — its iteration order is
+    // process-randomised (`RandomState`). A pure `sort_by_key(|c| c.2)`
+    // (distance-squared only) is stable, so EQUIDISTANT candidates retain
+    // that random `iter_bound()` relative order. The streaming window is a
+    // symmetric 16×2×16 grid, so equidistant ties are pervasive — the
+    // `.take(cap)` below then picks a NON-DETERMINISTIC set of the nearest
+    // `cap` segments each tick.
+    //
+    // That is the source of the producer's run-to-run dispatch-order
+    // non-determinism (Phase 3i probe 4: `PAIR_FP` — the pairing SET — is
+    // constant run-to-run, but `ORDER_FP` — the dispatch ORDER — varies).
+    // The producer chain is internally address-incoherent (`calc_block`
+    // append-cursor `blocks`/`voxels` vs slot-major `block_bounds`/
+    // `voxel_bounds` `dispatch_offset` — see `04-impl-3i-impl.md`
+    // § Investigation + Side notes), so a different dispatch order yields a
+    // different `blocks`/`voxels`/`chunks` buffer → the bimodal
+    // "full world OR all-sky" render.
+    //
+    // Fix: tie-break the sort by `(world_seg, slot)` so the candidate order
+    // — hence the per-tick `.take(cap)` admission batch, hence the
+    // producer's global dispatch order — is a fixed deterministic function
+    // of the (deterministic) camera path on EVERY run. This does NOT fix
+    // the underlying allocator incoherence (a flagged `/refactor`); it
+    // removes the non-determinism that turns that incoherence into a
+    // run-to-run coin flip.
+    candidates.sort_by(|a, b| {
+        a.2.cmp(&b.2)
+            .then_with(|| a.1 .0.x.cmp(&b.1 .0.x))
+            .then_with(|| a.1 .0.y.cmp(&b.1 .0.y))
+            .then_with(|| a.1 .0.z.cmp(&b.1 .0.z))
+            .then_with(|| a.0 .0.cmp(&b.0 .0))
+    });
 
     for (slot, world, _dsq) in candidates.into_iter().take(cap) {
         // farlands-precision Phase 10 — capture the slot's CURRENT

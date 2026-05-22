@@ -135,6 +135,18 @@ pub const STREAMING_WINDOW_SHIFT_DIFF_RECT_FRACS: (f32, f32, f32, f32) =
 ///   under it.
 pub const STREAMING_WINDOW_SHIFT_DELTA_FLOOR: f32 = 24.0;
 
+/// **Liveness floor** (streaming-v2 Phase 3i). The gate's A-vs-B Δ comparison
+/// false-PASSes when the streaming preset renders all-sky (both captures are
+/// uniform sky → Δ≈0 → "world stayed fixed" verdict on a non-rendering
+/// frame). To close that hole, capture A's central rect must show a
+/// per-channel colour spread (max-min over the rect, averaged across R/G/B)
+/// of at least this value — a sky-only rect is near-flat (spread → 0), a rect
+/// containing terrain has a wide spread (terrain shading vs sky is tens of
+/// levels). Conservative floor: a genuinely-rendered streaming frame's
+/// central rect spans terrain + horizon + sky and spreads ≫ 16; pure sky
+/// spreads only a few levels of gradient. 16.0 cleanly separates the two.
+pub const STREAMING_WINDOW_SHIFT_LIVENESS_MIN_SPREAD: f32 = 16.0;
+
 /// The window-origin advance the gate forces, in segments along X. `+1`
 /// segment = 256 voxels. One segment is the minimal advance that exercises
 /// the symptom-2 mechanism (the renderer re-addresses `chunks[]` one segment
@@ -554,6 +566,29 @@ pub fn assert_streaming_window_shift(
         ));
     }
 
+    // streaming-v2 Phase 3i — LIVENESS CLAUSE. This gate compares capture A
+    // vs B; when the streaming preset renders all-sky BOTH captures are
+    // uniform sky, the A->B Δ is ≈0, and the symptom-2 verdict below
+    // false-PASSes (sky == sky). Before trusting the Δ, assert capture A's
+    // central rect is NOT uniform sky — i.e. the world actually rendered.
+    // A non-rendering frame is a terrain-producer failure, not a symptom-2
+    // PASS. Metric: per-channel colour spread (max-min) of A's central rect;
+    // a sky-only rect is near-flat, a rect with terrain has a wide spread.
+    let (lfx0, lfy0, lfx1, lfy1) = STREAMING_WINDOW_SHIFT_DIFF_RECT_FRACS;
+    let liveness_rect = Rect::from_fractional(a, lfx0, lfy0, lfx1, lfy1);
+    let a_central_spread = region_channel_spread(a, liveness_rect);
+    if a_central_spread < STREAMING_WINDOW_SHIFT_LIVENESS_MIN_SPREAD {
+        return Err(format!(
+            "streaming-window-shift gate FAIL — LIVENESS: capture A's central \
+             rect is near-uniform (per-channel colour spread {a_central_spread:.2} \
+             < {:.2} floor) — the streaming preset rendered all-sky / no \
+             terrain. {origin_msg}. The symptom-2 Δ comparison is meaningless \
+             on a non-rendering frame (sky-vs-sky Δ≈0 would false-PASS); this \
+             is a terrain-producer failure upstream of the symptom-2 metric.",
+            STREAMING_WINDOW_SHIFT_LIVENESS_MIN_SPREAD,
+        ));
+    }
+
     // The metric. A correctly-addressed renderer drives both deltas toward ~0
     // (the camera's absolute world pose is identical across A and B, so a
     // correct renderer produces the same frame — only TAA / GI temporal
@@ -650,6 +685,34 @@ fn region_mean_pixel_delta(a: &Framebuffer, b: &Framebuffer, rect: Rect) -> f32 
     } else {
         (acc / (n as f64 * 3.0)) as f32
     }
+}
+
+/// streaming-v2 Phase 3i — per-channel colour spread (`max - min`, averaged
+/// across R/G/B) of `fb` over `rect`, `0.0..=255.0`. A uniform-sky rect is
+/// near-flat (spread → 0); a rect containing rendered terrain has a wide
+/// spread. Used by the liveness clause to reject all-sky capture-A frames.
+fn region_channel_spread(fb: &Framebuffer, rect: Rect) -> f32 {
+    let mut min = [255u8; 3];
+    let mut max = [0u8; 3];
+    let mut n = 0u64;
+    for y in rect.y0..rect.y1 {
+        for x in rect.x0..rect.x1 {
+            let p = fb.pixel(x, y);
+            for c in 0..3 {
+                min[c] = min[c].min(p[c]);
+                max[c] = max[c].max(p[c]);
+            }
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return 0.0;
+    }
+    let mut acc = 0.0f32;
+    for c in 0..3 {
+        acc += (max[c] as f32) - (min[c] as f32);
+    }
+    acc / 3.0
 }
 
 /// Resolve the absolute on-disk paths of the two capture PNGs.

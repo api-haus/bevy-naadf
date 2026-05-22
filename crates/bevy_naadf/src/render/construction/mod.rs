@@ -1303,6 +1303,86 @@ pub fn prepare_construction(
             bind_groups.construction_noise_terrain = None;
         }
 
+        // streaming-v2 Phase 3i (H1 fix) — allocate the REAL, production-sized
+        // `hash_map` + `hash_coefficients` for the streaming preset.
+        //
+        // The streaming producer runs `chunk_calc.wgsl::calc_block_from_raw_data`
+        // — whose `get_voxel_pointer` open-addressing dedup hashes every mixed
+        // block into `hash_map` and reads `hash_coefficients[0..65]`. But the
+        // `want_gpu_producer && !gpu_producer_has_run` real-allocation block
+        // at `:665-720` only fires when `dense_voxel_types` is non-empty OR
+        // `ModelData` is present — and the `ProceduralStreaming` preset has
+        // neither (`grid.rs` — `dense_voxel_types: Vec::new()`, no
+        // `ModelData`). So `want_gpu_producer = false` for streaming and the
+        // real-alloc block is SKIPPED; the W2-placeholder block at `:~1601`
+        // then binds a degenerate 16-byte (1-slot) `hash_map` and 4-byte
+        // (1-u32) `hash_coefficients`. `get_voxel_pointer` then OOB-clamps
+        // every probe to `hash_map[0]` → a collision storm; the hash is
+        // degenerate (`hash_coefficients[1..64]` OOB-read 0).
+        //
+        // This is the SAME bug class OLD `feat/streaming-world` already
+        // patched for the W5/vox path (`mod.rs:1246-1262` widened
+        // `want_gpu_producer` for `model_data`), but OLD's widening did NOT
+        // cover the streaming arm. We do NOT widen `want_gpu_producer` here —
+        // that predicate ALSO gates the W3 bounds-init seed (`:1370`) and
+        // widening it would silently flip that gate (H2). Instead we allocate
+        // the real buffers directly in this streaming block, next to
+        // `segment_voxel_buffer`, leaving `want_gpu_producer` untouched.
+        //
+        // Sizing mirrors the `want_gpu_producer` real-alloc block at
+        // `:676-718`: `initial_hash_map_size` slots × 16 B per `HashValueSlot`,
+        // zero-initialised (the CAS loop claims a slot only when
+        // `voxel_pointer == EMPTY_BLOCK(0)`, so an uninitialised buffer is
+        // unsound — C# explicitly `Clear()`s it at `BlockHashingHandler.cs:74`);
+        // `hash_coefficients` = 65 u32s.
+        {
+            let hash_map_slots = construction_config.initial_hash_map_size as u64;
+            if gpu.hash_map.as_ref().map(|b| b.size()).unwrap_or(0)
+                < hash_map_slots * 16
+            {
+                let buf = render_device.create_buffer(&BufferDescriptor {
+                    label: Some("naadf_hash_map_streaming"),
+                    size: hash_map_slots * 16,
+                    usage: BufferUsages::STORAGE
+                        | BufferUsages::COPY_DST
+                        | BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+                // Zero the whole buffer in 256-KiB chunks (wgpu chunks
+                // `write_buffer` staging internally) — see the real-alloc
+                // block's rationale.
+                let zero_chunk = vec![0u32; 65536];
+                let total_u32s = (hash_map_slots * 4) as usize;
+                let mut written = 0usize;
+                while written < total_u32s {
+                    let remaining = total_u32s - written;
+                    let n = remaining.min(zero_chunk.len());
+                    render_queue.write_buffer(
+                        &buf,
+                        (written * 4) as u64,
+                        bytemuck::cast_slice(&zero_chunk[..n]),
+                    );
+                    written += n;
+                }
+                gpu.hash_map = Some(buf);
+                bind_groups.construction_world = None;
+            }
+            if gpu.hash_coefficients.as_ref().map(|b| b.size()).unwrap_or(0)
+                < 65 * 4
+            {
+                let coeffs = hashing::hash_coefficients();
+                let buf = render_device.create_buffer(&BufferDescriptor {
+                    label: Some("naadf_hash_coefficients_streaming"),
+                    size: 65 * 4,
+                    usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                render_queue.write_buffer(&buf, 0, bytemuck::cast_slice(&coeffs));
+                gpu.hash_coefficients = Some(buf);
+                bind_groups.construction_world = None;
+            }
+        }
+
         // (2) `noise_terrain_params_buffer` — 96 B uniform, rewritten per
         // admitted segment.
         if gpu.noise_terrain_params_buffer.is_none() {
@@ -1364,10 +1444,40 @@ pub fn prepare_construction(
     // is still empty (producer hasn't run yet). The producer flips the flag
     // when it runs in the render-graph; that flip is visible to
     // `prepare_construction` on the next frame.
+    //
+    // streaming-v2 Phase 3i (H2 fix) — the streaming producer NEVER sets
+    // `gpu_producer_has_run` (`producer.rs` returns before the W5/dense
+    // `… = true` sites) AND `want_gpu_producer = false` for the streaming
+    // preset (no dense data, no `ModelData`). So `(!want_gpu_producer ||
+    // gpu_producer_has_run)` collapses to `true` for streaming and the seed
+    // fires on the FIRST frame the W3 family is built — before the producer
+    // has dispatched ANY segment. Setting `bounds_initialized = true` then
+    // un-gates the regime-2 `naadf_bounds_compute_node`, which begins
+    // RMW-expanding AADFs over an empty `chunks` buffer (long-skip AADFs
+    // baked through yet-to-be-produced chunks — the `03n` "AADF building"
+    // bug class `StreamingExtractRender::cold_start_complete` was added to
+    // guard). Gate the streaming seed on `cold_start_complete` (the
+    // residency reports every slot admitted at least once → the producer
+    // has dispatched all 512 segments → `chunks` carries real state).
+    let streaming_bounds_seed_ready = streaming_extract
+        .as_deref()
+        .map(|s| {
+            // Non-streaming, non-static presets: the seed's existing
+            // `(!want_gpu_producer || gpu_producer_has_run)` clause governs;
+            // this predicate is `true` so it does not further restrict them.
+            if !s.streaming_mode_active {
+                return true;
+            }
+            // Streaming preset: wait for the producer to finish its
+            // cold-start whole-world dispatch before seeding W3.
+            s.cold_start_complete
+        })
+        .unwrap_or(true);
     if construction_config.gpu_construction_enabled
         && bound_group_count > 0
         && !gpu.bounds_initialized
         && (!want_gpu_producer || gpu.gpu_producer_has_run)
+        && streaming_bounds_seed_ready
     {
         let Some(initial_pipeline) = pipeline_cache
             .get_compute_pipeline(pipelines.bounds_calc_pipeline_add_initial)
